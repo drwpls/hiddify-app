@@ -298,7 +298,9 @@ class BoxService(
         }
         GlobalScope.launch(Dispatchers.IO) { DefaultNetworkListener.stop(preTunNetworkWatch) }
         notification.show(activeProfileName, R.string.status_started)
-        notification.start(mutualTls = true)
+        GlobalScope.launch(Dispatchers.Main) {
+            if (status.value == Status.Started && stagedSession) notification.start(mutualTls = true)
+        }
         return true
     }
 
