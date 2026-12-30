@@ -1,8 +1,8 @@
-name: Fork Android SSO APK
+name: FortiGate pre-TUN Android prototype
 
 on:
   push:
-    branches: [android-external-sso]
+    branches: [android-pre-tun-sso]
   workflow_dispatch:
 
 permissions:
@@ -16,11 +16,25 @@ jobs:
   android-arm64:
     if: github.repository == 'drwpls/hiddify-app'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Check out the core and its pinned dependencies
+        uses: actions/checkout@v7
+        with:
+          repository: hiddify/hiddify-core
+          ref: 9ef0b0b8653acc586de0b52ff0769b782b76490c
+          path: hiddify-core
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: hiddify-core/go.mod
+          cache: false
 
       - name: Free disk space
         run: |
@@ -52,57 +66,66 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
 
-      - name: Fetch the pinned Hiddify beta core
-        # Stable 6.2.1 predates browser SSO. Pin the upstream beta asset and verify its bytes,
-        # rather than downloading a mutable draft asset by name.
+      - name: Apply and test the pre-TUN core change
         run: |
-          core_tar="$RUNNER_TEMP/hiddify-lib-android.tar.gz"
-          curl -fLsS --retry 3 -H 'Accept: application/octet-stream' \
-            https://api.github.com/repos/hiddify/hiddify-core/releases/assets/968546335 \
-            -o "$core_tar"
-          echo "1abab1fdc2f4d77c7592be3bf0c1c684726a061943e92f668f77e205995513a1  $core_tar" | sha256sum -c -
-          mkdir -p android/app/libs
-          tar -xzf "$core_tar" -C android/app/libs
-          rm "$core_tar"
+          patch_dir="$GITHUB_WORKSPACE/build-support/pre-tun-sso"
+          git -C hiddify-core apply --check "$patch_dir/hiddify-core.patch"
+          git -C hiddify-core apply "$patch_dir/hiddify-core.patch"
+          if [[ -f "$patch_dir/hiddify-sing-box.patch" ]]; then
+            git -C hiddify-core/hiddify-sing-box apply --check "$patch_dir/hiddify-sing-box.patch"
+            git -C hiddify-core/hiddify-sing-box apply "$patch_dir/hiddify-sing-box.patch"
+          fi
+          cd hiddify-core
+          tags=$(make -s NAIVE=0 print-TAGS)
+          go test -tags "$tags" -ldflags=-checklinkname=0 ./v2/hcore
+          go test -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-box -run '^TestH_DeferredTUN'
+          go test -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-box/protocol/openconnect -run '^TestH_FortinetSessionID'
 
-      - name: Build the signed ARM64 APK
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_EXTERNAL_SSO_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_EXTERNAL_SSO_KEYSTORE_PASSWORD }}
+      - name: Build the patched ARM64 core
         run: |
-          test -n "$KEYSTORE_BASE64" && test -n "$KEYSTORE_PASSWORD"
-          umask 077
-          keystore="$RUNNER_TEMP/hiddify-sso-release.p12"
-          trap 'rm -f "$keystore" android/key.properties' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          printf '%s\n' "storeFile=$keystore" "storePassword=$KEYSTORE_PASSWORD" \
-            "keyPassword=$KEYSTORE_PASSWORD" 'keyAlias=release' > android/key.properties
-          unset KEYSTORE_BASE64 KEYSTORE_PASSWORD
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path('hiddify-core/platform/ffi/ffi.json')
+          model = json.loads(path.read_text())
+          android = next(platform for platform in model['platforms'] if platform['id'] == 'android')
+          android['targets'] = ['arm64']
+          path.write_text(json.dumps(model, indent=2) + '\n')
+          PY
+          mkdir -p android/app/libs
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" make SMALL=0 build-android-libs
+
+      - name: Build the debug-signed ARM64 test APK
+        run: |
+          test ! -f android/key.properties
           flutter build apk --release --target lib/main.dart --target-platform android-arm64 \
             --split-per-abi --build-number "$GITHUB_RUN_NUMBER" \
             --dart-define="commit=$(git rev-parse --short=7 HEAD)" \
             --dart-define="commit_date=$(git log -1 --format=%cd --date=format:%Y/%m/%d_%H:%M HEAD)"
 
-      - name: Verify package, native ABI, and release signature
+      - name: Test the Android pre-TUN policy guard
+        working-directory: android
+        run: ./gradlew :app:testReleaseUnitTest --tests '*.PreTunSsoTest'
+
+      - name: Verify the test APK
         run: |
           mkdir -p out
-          apk=out/Hiddify-SSO-Android-arm64.apk
+          apk=out/Hiddify-SSO-PreTUN-Android-arm64-test.apk
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$apk"
           build_tools="$ANDROID_HOME/build-tools/36.0.0"
           "$build_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
-          grep -F "package: name='com.drwpls.hiddify.sso'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='com.drwpls.hiddify.sso.pretun'" "$RUNNER_TEMP/apk-badging.txt"
           if grep -Fq application-debuggable "$RUNNER_TEMP/apk-badging.txt"; then exit 1; fi
           unzip -Z1 "$apk" | grep -E '^lib/[^/]+/[^/]+\.so$' > "$RUNNER_TEMP/apk-libraries.txt"
           test "$(cut -d/ -f2 "$RUNNER_TEMP/apk-libraries.txt" | sort -u)" = arm64-v8a
-          grep -Fx 'lib/arm64-v8a/libapp.so' "$RUNNER_TEMP/apk-libraries.txt"
-          grep -Ei 'hiddify|libbox' "$RUNNER_TEMP/apk-libraries.txt"
-          "$build_tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-signing.txt"
-          grep -Fi 'certificate SHA-256 digest: 6910ebc39ed567ab6a85cc488820c6c9fe259a14390467cce1c52e39a938abdf' "$RUNNER_TEMP/apk-signing.txt"
-          (cd out && sha256sum Hiddify-SSO-Android-arm64.apk > SHA256SUMS)
+          grep -Fx 'lib/arm64-v8a/libhiddifycore.so' "$RUNNER_TEMP/apk-libraries.txt"
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk"
+          (cd out && sha256sum Hiddify-SSO-PreTUN-Android-arm64-test.apk > SHA256SUMS)
 
       - uses: actions/upload-artifact@v7
         with:
-          name: android-arm64
+          name: pre-tun-android-arm64-test
           path: out
           if-no-files-found: error
           compression-level: 0

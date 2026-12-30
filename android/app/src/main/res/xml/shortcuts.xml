@@ -11,7 +11,7 @@
         <intent
             android:action="com.hiddify.app.CONNECT"
             android:targetClass="com.hiddify.hiddify.ShortcutActivity"
-            android:targetPackage="com.drwpls.hiddify.sso" />
+            android:targetPackage="com.drwpls.hiddify.sso.pretun" />
     </shortcut>
 
     <shortcut
@@ -22,7 +22,7 @@
         <intent
             android:action="com.hiddify.app.DISCONNECT"
             android:targetClass="com.hiddify.hiddify.ShortcutActivity"
-            android:targetPackage="com.drwpls.hiddify.sso" />
+            android:targetPackage="com.drwpls.hiddify.sso.pretun" />
     </shortcut>
 
     <shortcut
@@ -33,6 +33,6 @@
         <intent
             android:action="android.intent.action.MAIN"
             android:targetClass="com.hiddify.hiddify.ShortcutActivity"
-            android:targetPackage="com.drwpls.hiddify.sso" />
+            android:targetPackage="com.drwpls.hiddify.sso.pretun" />
     </shortcut>
 </shortcuts>

@@ -81,7 +81,7 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.drwpls.hiddify.sso"
+        applicationId "com.drwpls.hiddify.sso.pretun"
         minSdkVersion flutter.minSdkVersion
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
