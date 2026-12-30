@@ -204,8 +204,9 @@ class OvpnPrompt extends _$OvpnPrompt with AppLogger {
     final answered = await repo
         .answerAuthChallenge(proxy.tag, need.challenge.id, values ?? const {}, browser: browser)
         .run();
-    answered.getLeft().map((failure) {
-      loggy.warning("the login no longer waits for the answer", failure);
+    answered.getLeft().map((_) {
+      // A server error can include the sign-in answer, such as the callback URL.
+      loggy.warning("the login no longer waits for the answer");
       ref
           .read(inAppNotificationControllerProvider)
           .showErrorToast(t.pages.profiles.credentials.challengeFailed);

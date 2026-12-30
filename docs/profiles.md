@@ -299,9 +299,12 @@ with no profile, or one that is gone, whenever the active profile changes; `boot
   that a proxy goes through is in no group: the main list has it in `detours`, which `OvpnPrompt` reads too.
   A sign-in on a web page (single sign-on, SAML) comes as `authChallenge.browser`: `BrowserSignInDialog` (`lib/features/profile/sso/`) shows the
   page, `SignInWatch` tells when it has what the server waits for (cookies, response headers or a callback address), and the result goes to the same
-  login. Android, iOS and macOS show it in the app (`webview_flutter`); Windows and Linux in a window of an installed Chrome, Edge or Chromium with an
+  login. On Android, FortiGate's HTTPS SAML sign-in with an HTTP loopback callback opens in the default browser. The app receives the redirect
+  on IPv4 loopback (port 8020 unless the gateway specifies a port) and passes it to the pending login. The browser uses Android's current routing,
+  so keep the gateway and identity provider reachable without sending them through the FortiGate tunnel that's still waiting for sign-in.
+  Android keeps WebView for other browser challenges; iOS and macOS show the page in the app (`webview_flutter`). Windows and Linux open it in a window of an installed Chrome, Edge or Chromium with an
   empty profile of its own, deleted after it (`ChromiumSignIn`, over the DevTools protocol). Which page is
-  open is asked each time the cookies are read, as Chrome does not always tell a navigation. The page goes through the core's
+  open is asked each time the cookies are read, as Chrome does not always tell a navigation. The embedded and desktop browser flows use the core's
   `SignInProxy`, as the connection itself waits for the sign-in; a web view takes that proxy from iOS 17 and macOS 14 on, so
   in VPN mode the page does not load on older ones, and the dialog says so (`oldSystemHint`). A snap has its own `/tmp`, so the
   snap of Chromium gets its profile in `~/snap/chromium/common` (`ChromiumSignIn.profileParent`). On Android read cookies with `sign_in_cookies`: the plugin's `getCookies` cuts a value at its last `=`.

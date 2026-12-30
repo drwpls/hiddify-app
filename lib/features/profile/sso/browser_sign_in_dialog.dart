@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
 import 'package:hiddify/features/profile/sso/chromium_sign_in.dart';
+import 'package:hiddify/features/profile/sso/fortinet_browser_sign_in.dart';
 import 'package:hiddify/features/profile/sso/sign_in_watch.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
@@ -13,11 +14,13 @@ import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:hiddify/utils/platform_utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 /// Has the user sign in to a VPN server on its web page ([request], single sign-on), and pops the
-/// [AuthBrowserResult] that answers the server, or null when cancelled. The page is shown in the app on
-/// Android, iOS and macOS, and in a window of Chrome, Edge or Chromium on Windows and Linux.
+/// [AuthBrowserResult] that answers the server, or null when cancelled. Android opens compatible Fortinet
+/// redirects in the external browser; other Android, iOS and macOS sign-ins use a web view. Windows and
+/// Linux use a window of Chrome, Edge or Chromium.
 /// Once [withdrawn] completes, the login that waited is gone, and it closes as if cancelled.
 class BrowserSignInDialog extends ConsumerStatefulWidget {
   const BrowserSignInDialog({
@@ -37,7 +40,7 @@ class BrowserSignInDialog extends ConsumerStatefulWidget {
   final Stream<int> Function() openProxy;
   final Future<void>? withdrawn;
 
-  /// Whether the app shows the page itself.
+  /// Whether the platform uses a web view for sign-ins that are not handled externally.
   static bool get embedded => PlatformUtils.isMobile || PlatformUtils.isMacOS;
 
   /// Why the page may stay empty in VPN mode where the web view is too old to take the core's proxy: it goes into
@@ -63,6 +66,7 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
   Timer? _poll;
   WebViewController? _web;
   ChromiumSignIn? _browser;
+  FortinetBrowserSignIn? _external;
   bool _started = false;
   bool _closed = false;
   int _progress = 0;
@@ -75,7 +79,14 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
   void initState() {
     super.initState();
     widget.withdrawn?.then((_) => _close(null));
-    _openProxy();
+    // An external Android browser cannot use SignInProxy. Keep its callback listener independent of
+    // the gRPC/proxy stream, so backgrounding the app cannot cause the browser to open a second time.
+    final external = _external = PlatformUtils.isAndroid ? FortinetBrowserSignIn.fromChallenge(widget.request) : null;
+    if (external == null) {
+      _openProxy();
+    } else {
+      unawaited(_runExternal(external));
+    }
   }
 
   @override
@@ -85,6 +96,7 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
     _poll?.cancel();
     _proxy?.cancel();
     _browser?.cancel();
+    _external?.cancel();
     if (_web != null) unawaited(_forget());
     super.dispose();
   }
@@ -101,6 +113,7 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
   void _close(AuthBrowserResult? result) {
     if (_closed || !mounted) return;
     _closed = true;
+    _external?.cancel();
     // this route, not the top one: another dialog may be open over it
     final route = ModalRoute.of(context);
     if (route == null || !route.isActive) return;
@@ -143,8 +156,20 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
   }
 
   void _fail(String Function(Translations t) text) {
-    if (!mounted) return;
+    if (_closed || !mounted) return;
     setState(() => _error = text(ref.read(translationsProvider).requireValue));
+  }
+
+  Future<void> _runExternal(FortinetBrowserSignIn external) async {
+    try {
+      final result = await external.run((url) => launchUrl(url, mode: LaunchMode.externalApplication));
+      _close(result);
+    } catch (_) {
+      // Platform and HTTP exceptions can contain sign-in URLs or tokens.
+      if (_closed) return;
+      loggy.warning('could not open or receive the external sign-in');
+      _fail((t) => t.pages.profiles.credentials.browserFailed);
+    }
   }
 
   Future<void> _runBrowser(int port) async {
@@ -243,7 +268,7 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
               if (_error case final error?)
                 Text(error)
               else ...[
-                if (!BrowserSignInDialog.embedded) ...[
+                if (_external != null || !BrowserSignInDialog.embedded) ...[
                   Text(t.pages.profiles.credentials.browserMsg(name: widget.name)),
                   const SizedBox(height: 16),
                 ],
