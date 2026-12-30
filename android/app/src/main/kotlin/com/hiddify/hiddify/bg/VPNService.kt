@@ -23,6 +23,9 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 
     companion object {
         private const val TAG = "A/VPNService"
+        // The activity binds the selected native service before starting it. Main thread only.
+        internal var boundService: VPNService? = null
+            private set
     }
 
     private val service = BoxService(this, this)
@@ -30,6 +33,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     override fun onCreate() {
         Application.initialize(this)
         super.onCreate()
+        boundService = this
         service.onCreate()
     }
 
@@ -52,6 +56,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     }
 
     override fun onDestroy() {
+        if (boundService === this) boundService = null
         service.onDestroy()
     }
 
@@ -97,6 +102,9 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     }
 
     val blocking: Boolean get() = blockFd != null
+
+    internal fun allowsPreTunSso(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+        runCatching { !isAlwaysOn && !isLockdownEnabled }.getOrDefault(false)
 
     var systemProxyAvailable = false
     var systemProxyEnabled = false
@@ -213,10 +221,12 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
             systemProxyEnabled = false
         }
 
+        service.beforeOpenTun()
         val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
         // the core's TUN has replaced the kill switch's: nothing was let out in between
         releaseBlock()
         service.fileDescriptor = pfd
+        service.onTunEstablished()
         return pfd.fd
     }
 

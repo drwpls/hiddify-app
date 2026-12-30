@@ -42,8 +42,11 @@ class _Connection implements ConnectionRepository {
   }
 
   @override
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) =>
-      _call('connect ${activeProfile.id}');
+  TaskEither<ConnectionFailure, Unit> connect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  }) => _call('connect ${activeProfile.id}');
 
   @override
   TaskEither<ConnectionFailure, Unit> reconnect(

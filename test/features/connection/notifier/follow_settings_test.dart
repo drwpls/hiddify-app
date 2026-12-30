@@ -41,7 +41,11 @@ class _Repo implements ConnectionRepository {
   }
 
   @override
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) => _call('connect');
+  TaskEither<ConnectionFailure, Unit> connect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  }) => _call('connect');
 
   @override
   Future<void> releaseKillSwitch() async => calls.add('release');

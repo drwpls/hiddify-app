@@ -1,0 +1,528 @@
+diff --git a/v2/hcore/auth_challenge.go b/v2/hcore/auth_challenge.go
+index 8e88aa5..ae41433 100644
+--- a/v2/hcore/auth_challenge.go
++++ b/v2/hcore/auth_challenge.go
+@@ -95,7 +95,11 @@ func answerForm(form *adapter.VPNAuthForm, values map[string]string) map[string]
+ // with code FAILED, not a gRPC error. The values are never logged.
+ func (s *CoreService) AnswerAuthChallenge(ctx context.Context, in *AnswerAuthChallengeRequest) (*hcommon.Response, error) {
+ 	if err := static.answerAuthChallenge(in); err != nil {
+-		Log(LogLevel_WARNING, LogType_CORE, "answer to the server of ", in.Tag, ": ", err)
++		if stage := pendingPreTunSSO.Load(); stage == nil || stage.tag != in.Tag {
++			Log(LogLevel_WARNING, LogType_CORE, "answer to the server of ", in.Tag, ": ", err)
++		} else {
++			err = errPreTunSSOFailed
++		}
+ 		return &hcommon.Response{Code: hcommon.ResponseCode_FAILED, Message: err.Error()}, nil
+ 	}
+ 	return &hcommon.Response{Code: hcommon.ResponseCode_OK}, nil
+@@ -110,9 +114,32 @@ func (h *HiddifyInstance) answerAuthChallenge(in *AnswerAuthChallengeRequest) er
+ 	if !loaded {
+ 		return E.New("proxy not found: ", in.Tag)
+ 	}
++	stage := pendingPreTunSSO.Load()
++	if stage != nil && stage.tag == in.Tag {
++		pending := stage.endpoint.VPNStatus().AuthChallenge
++		if stage.active.Load() || proxy != stage.endpoint || pending == nil || pending.Browser == nil || pending.ID != in.Id {
++			return errPreTunSSOFailed
++		}
++		if !stage.sameNetwork() || contextErr(stage.ctx) != nil || in.Browser == nil {
++			stage.finish(stage.ctx, nil, nil, errPreTunSSOFailed)
++			if in.Browser == nil {
++				return nil
++			}
++			return errPreTunSSOFailed
++		}
++	}
+ 	if err := answerAuth(proxy, in); err != nil {
+ 		return err
+ 	}
++	if stage != nil && stage.tag == in.Tag {
++		id := in.Id
++		stage.accepted.Store(&id)
++		select {
++		case stage.answered <- struct{}{}:
++		default:
++		}
++		return nil
++	}
+ 	// a client on demand connects only while something uses it: the test does, and gives its ping
+ 	if monitor := monitoring.Get(ctx); monitor != nil {
+ 		monitor.TestNow(in.Tag)
+diff --git a/v2/hcore/hotreload.go b/v2/hcore/hotreload.go
+index d37e557..6bbc255 100644
+--- a/v2/hcore/hotreload.go
++++ b/v2/hcore/hotreload.go
+@@ -50,6 +50,9 @@ func hotReloadPanicked(err error) (*CoreInfoResponse, error) {
+ 
+ // hotReloadLocked is HotReload; static.lock must be held.
+ func hotReloadLocked(ctx context.Context, in *StartRequest, hopt *config.HiddifyOptions) (*CoreInfoResponse, error) {
++	if pendingPreTunSSO.Load() != nil {
++		return hotReloadError(MessageType_ERROR_BUILDING_CONFIG, errPreTunSSOPending)
++	}
+ 	if err := contextErr(ctx); err != nil {
+ 		return hotReloadError(MessageType_HOT_RELOAD_FAILED, fmt.Errorf("hot reload cancelled: %w", err))
+ 	}
+diff --git a/v2/hcore/pre_tun_sso.go b/v2/hcore/pre_tun_sso.go
+new file mode 100644
+index 0000000..7f3564b
+--- /dev/null
++++ b/v2/hcore/pre_tun_sso.go
+@@ -0,0 +1,233 @@
++package hcore
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"net/url"
++	"path/filepath"
++	"sync/atomic"
++	"time"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/daemon"
++	"github.com/sagernet/sing-box/option"
++	"google.golang.org/grpc/metadata"
++)
++
++type preTunSSOKey struct{}
++
++const preTunSSOMetadata = "x-hiddify-pre-tun-sso"
++
++var (
++	pendingPreTunSSO    atomic.Pointer[preTunSSO]
++	errPreTunSSOPending = errors.New("FortiGate pre-VPN sign-in: disconnect before changing settings")
++	errPreTunSSOFailed  = errors.New("FortiGate pre-VPN sign-in did not complete")
++)
++
++type preTunSSO struct {
++	tag      string
++	full     *option.Options
++	request  *StartRequest
++	instance *daemon.StartedService
++	endpoint adapter.VPNAuthEndpoint
++	network  adapter.NetworkManager
++	ctx      context.Context
++	env      uint64
++	accepted atomic.Pointer[string]
++	answered chan struct{}
++	active   atomic.Bool
++}
++
++func requestsPreTunSSO(ctx context.Context) bool {
++	values := metadata.ValueFromIncomingContext(ctx, preTunSSOMetadata)
++	return C.IsAndroid && len(values) == 1 && values[0] == "1"
++}
++
++func preparePreTunSSO(ctx context.Context, hopt *config.HiddifyOptions, full *option.Options, systemProxy *config.SystemProxyTarget) (*option.Options, *preTunSSO, error) {
++	if enabled, _ := ctx.Value(preTunSSOKey{}).(bool); !enabled {
++		return full, nil, nil
++	}
++	stage, err := selectPreTunSSO(hopt, full, systemProxy)
++	if err != nil {
++		return full, nil, err
++	}
++	if stage == nil {
++		return nil, nil, errors.New("pre-VPN sign-in requires a FortiGate SAML endpoint")
++	}
++	staged := *full
++	staged.Inbounds = nil
++	for _, inbound := range full.Inbounds {
++		if inbound.Type != C.TypeTun {
++			staged.Inbounds = append(staged.Inbounds, inbound)
++		}
++	}
++	return &staged, stage, nil
++}
++
++func selectPreTunSSO(hopt *config.HiddifyOptions, full *option.Options, systemProxy *config.SystemProxyTarget) (*preTunSSO, error) {
++	var candidate *option.Endpoint
++	var ed *option.OpenConnectEndpointOptions
++	for i := range full.Endpoints {
++		end := &full.Endpoints[i]
++		options, ok := end.Options.(*option.OpenConnectEndpointOptions)
++		if !ok || options.Flavor != "fortinet" {
++			continue
++		}
++		server, err := url.Parse(options.Server)
++		if err != nil || server.Path != "/remote/saml/start" {
++			continue
++		}
++		if candidate != nil {
++			return nil, errors.New("pre-VPN sign-in supports one FortiGate endpoint")
++		}
++		if server.Scheme != "https" || server.Hostname() == "" || server.User != nil || server.Fragment != "" ||
++			options.TLS.Insecure || options.AllowInsecureCrypto || options.System || options.Detour.Tag != "" ||
++			options.ExternalAuthDisabled || options.Username != "" || options.Password != "" || options.Cookie != "" ||
++			options.Token != nil || len(options.FormEntries) != 0 {
++			return nil, errors.New("pre-VPN sign-in requires direct HTTPS FortiGate SSO with certificate checks and no saved credentials")
++		}
++		candidate, ed = end, options
++	}
++	if candidate == nil {
++		return nil, nil
++	}
++	if !hopt.EnableTun || hopt.KillSwitch || hopt.NetworkBonding || hopt.RouterMode || systemProxy != nil {
++		return nil, errors.New("pre-VPN sign-in is incompatible with the selected VPN settings")
++	}
++	tuns := 0
++	for _, inbound := range full.Inbounds {
++		if inbound.Type == C.TypeTun {
++			tuns++
++			continue
++		}
++		if inbound.Type != C.TypeMixed && inbound.Type != C.TypeSOCKS && inbound.Type != C.TypeHTTP {
++			return nil, errors.New("pre-VPN sign-in does not support this inbound")
++		}
++		listener, ok := inbound.Options.(option.ListenOptionsWrapper)
++		if !ok {
++			return nil, errors.New("pre-VPN sign-in does not support this inbound")
++		}
++		listen := listener.TakeListenOptions().Listen
++		if listen == nil || !listen.Build(netip.Addr{}).IsLoopback() {
++			return nil, errors.New("pre-VPN sign-in allows loopback listeners only")
++		}
++		if mixed, ok := inbound.Options.(*option.HTTPMixedInboundOptions); ok && mixed.SetSystemProxy {
++			return nil, errors.New("pre-VPN sign-in cannot set a system proxy")
++		}
++	}
++	if tuns != 1 {
++		return nil, errors.New("pre-VPN sign-in requires exactly one Android TUN")
++	}
++	// Both versions must have the same non-lazy, eager endpoint to keep this authenticated session.
++	copy := *ed
++	copy.OnDemand = false
++	candidate.Options = &copy
++	candidate.Lazy = false
++	return &preTunSSO{tag: candidate.Tag, full: full, answered: make(chan struct{}, 1)}, nil
++}
++
++func (p *preTunSSO) setInstance(instance *daemon.StartedService) error {
++	p.instance = instance
++	box := instance.Instance().Box()
++	outbound, _ := box.Outbound().Outbound(p.tag)
++	endpoint, ok := outbound.(adapter.VPNAuthEndpoint)
++	if !ok {
++		return errPreTunSSOFailed
++	}
++	p.endpoint = endpoint
++	p.network = box.Network()
++	p.env = p.network.NetworkEnvironment()
++	return nil
++}
++
++func (p *preTunSSO) sameNetwork() bool {
++	return p.network.NetworkEnvironment() == p.env
++}
++
++func (p *preTunSSO) wait(ctx context.Context, key, requestKey []byte) {
++	timer := time.NewTimer(3 * time.Minute)
++	defer timer.Stop()
++	for {
++		change := p.endpoint.StatusUpdated()
++		status := p.endpoint.VPNStatus()
++		id := p.accepted.Load()
++		challenge := status.AuthChallenge
++		if !p.sameNetwork() || status.Error != "" || challenge != nil && (challenge.Browser == nil || (id != nil && challenge.ID != *id)) {
++			p.finish(ctx, nil, nil, errPreTunSSOFailed)
++			return
++		}
++		if id != nil && status.State() == adapter.VPNStateConnected {
++			p.finish(ctx, key, requestKey, nil)
++			return
++		}
++		select {
++		case <-change:
++		case <-p.answered:
++		case <-stopSignal(ctx):
++			return
++		case <-ctx.Done():
++			return
++		case <-timer.C:
++			p.finish(ctx, nil, nil, errors.New("FortiGate pre-VPN sign-in timed out"))
++			return
++		}
++	}
++}
++
++func (p *preTunSSO) finish(ctx context.Context, key, requestKey []byte, reason error) {
++	queue.Lock()
++	if pendingPreTunSSO.Load() != p || contextErr(ctx) != nil {
++		queue.Unlock()
++		return
++	}
++	enqueueLocked(operationStart, "pre-TUN FortiGate", func() (*CoreInfoResponse, error) {
++		if pendingPreTunSSO.Load() != p || static.startedService.Load() != p.instance || contextErr(ctx) != nil {
++			return nil, nil
++		}
++		if reason == nil {
++			reason = p.instance.ActivateDeferredTUN(ctx, p.full, func() error {
++				box := p.instance.Instance().Box()
++				current, _ := box.Outbound().Outbound(p.tag)
++				if current != p.endpoint || !p.sameNetwork() || p.accepted.Load() == nil ||
++					p.endpoint.VPNStatus().State() != adapter.VPNStateConnected || contextErr(ctx) != nil {
++					return errPreTunSSOFailed
++				}
++				return nil
++			})
++		}
++		if reason != nil {
++			_, _ = stopLocked()
++			return errorWrapper(MessageType_START_SERVICE, errPreTunSSOFailed)
++		}
++		p.active.Store(true)
++		appliedConfig, appliedRequest = key, requestKey
++		saveLastStartRequest(p.request)
++		saveCurrentConfig(ctx, filepath.Join(sWorkingPath, "data/current-config.json"), *p.full)
++		watchEgressRouting(static.Box(), p.full)
++		startConnectivityWatcher()
++		Log(LogLevel_INFO, LogType_CORE, "Android VPN routes activated after FortiGate sign-in")
++		go p.stopForNewSignIn(ctx)
++		return nil, nil
++	})
++	queue.Unlock()
++}
++
++func (p *preTunSSO) stopForNewSignIn(ctx context.Context) {
++	for {
++		change := p.endpoint.StatusUpdated()
++		if p.endpoint.VPNStatus().AuthChallenge != nil {
++			p.finish(ctx, nil, nil, errPreTunSSOFailed)
++			return
++		}
++		select {
++		case <-change:
++		case <-stopSignal(ctx):
++			return
++		case <-ctx.Done():
++			return
++		}
++	}
++}
+diff --git a/v2/hcore/pre_tun_sso_test.go b/v2/hcore/pre_tun_sso_test.go
+new file mode 100644
+index 0000000..ab3d13c
+--- /dev/null
++++ b/v2/hcore/pre_tun_sso_test.go
+@@ -0,0 +1,80 @@
++package hcore
++
++import (
++	"context"
++	"testing"
++
++	"github.com/hiddify/hiddify-core/v2/config"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++func preTunTestConfig() (*config.HiddifyOptions, *option.Options) {
++	settings := &config.HiddifyOptions{}
++	settings.EnableTun = true
++	return settings, &option.Options{
++		Inbounds: []option.Inbound{{Tag: "vpn", Type: C.TypeTun}},
++		Endpoints: []option.Endpoint{{
++			Tag: "work", Type: C.TypeOpenConnect, Lazy: true,
++			Options: &option.OpenConnectEndpointOptions{
++				Server: "https://vpn.example.test:4443/remote/saml/start", Flavor: "fortinet", OnDemand: true,
++			},
++		}},
++	}
++}
++
++func TestPreTunSSOPreservesEndpointAndDefersOnlyTUN(t *testing.T) {
++	settings, full := preTunTestConfig()
++	got, stage, err := preparePreTunSSO(context.Background(), settings, full, nil)
++	if err != nil || stage != nil || got != full {
++		t.Fatalf("ordinary start changed: %v", err)
++	}
++	ctx := context.WithValue(context.Background(), preTunSSOKey{}, true)
++	got, stage, err = preparePreTunSSO(ctx, settings, full, nil)
++	if err != nil || stage == nil || len(got.Inbounds) != 0 || len(full.Inbounds) != 1 {
++		t.Fatalf("did not separate TUN from the staged core: %v", err)
++	}
++	endpoint := got.Endpoints[0]
++	if endpoint.Tag != stage.tag || endpoint.Options != full.Endpoints[0].Options || endpoint.Lazy ||
++		endpoint.Options.(*option.OpenConnectEndpointOptions).OnDemand {
++		t.Fatal("FortiGate must run eagerly and remain unchanged at activation")
++	}
++}
++
++func TestPreTunSSODeclinesUnsupportedSettings(t *testing.T) {
++	for name, change := range map[string]func(*config.HiddifyOptions, *option.Options){
++		"kill switch": func(s *config.HiddifyOptions, _ *option.Options) { s.KillSwitch = true },
++		"no TUN":      func(s *config.HiddifyOptions, _ *option.Options) { s.EnableTun = false },
++		"bonding":     func(s *config.HiddifyOptions, _ *option.Options) { s.NetworkBonding = true },
++		"extra TUN":   func(_ *config.HiddifyOptions, o *option.Options) { o.Inbounds = append(o.Inbounds, o.Inbounds[0]) },
++		"all-address listener": func(_ *config.HiddifyOptions, o *option.Options) {
++			o.Inbounds = append(o.Inbounds, option.Inbound{Type: C.TypeMixed, Options: &option.HTTPMixedInboundOptions{}})
++		},
++		"insecure TLS": func(_ *config.HiddifyOptions, o *option.Options) {
++			o.Endpoints[0].Options.(*option.OpenConnectEndpointOptions).TLS.Insecure = true
++		},
++		"detour": func(_ *config.HiddifyOptions, o *option.Options) {
++			o.Endpoints[0].Options.(*option.OpenConnectEndpointOptions).Detour.Tag = "personal-proxy"
++		},
++		"stored session": func(_ *config.HiddifyOptions, o *option.Options) {
++			o.Endpoints[0].Options.(*option.OpenConnectEndpointOptions).Cookie = "test-only"
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			settings, options := preTunTestConfig()
++			change(settings, options)
++			if stage, err := selectPreTunSSO(settings, options, nil); stage != nil || err == nil {
++				t.Fatal("pre-VPN start accepted incompatible options")
++			}
++		})
++	}
++}
++
++func TestPreTunSSOExplicitRequestCannotStartANormalTUN(t *testing.T) {
++	settings, full := preTunTestConfig()
++	full.Endpoints = nil
++	ctx := context.WithValue(context.Background(), preTunSSOKey{}, true)
++	if startup, stage, err := preparePreTunSSO(ctx, settings, full, nil); startup != nil || stage != nil || err == nil {
++		t.Fatal("an explicit pre-VPN start fell back to an ordinary start")
++	}
++}
+diff --git a/v2/hcore/restart.go b/v2/hcore/restart.go
+index e922b29..4686df5 100644
+--- a/v2/hcore/restart.go
++++ b/v2/hcore/restart.go
+@@ -30,6 +30,9 @@ func Restart(ctx context.Context, in *StartRequest) (*CoreInfoResponse, error) {
+ // queueRestartLocked queues a restart: it cancels the starts queued before it, and a stop
+ // called after it cancels its start; queue must be locked.
+ func queueRestartLocked(ctx context.Context, in *StartRequest) <-chan operationResult {
++	if stage := pendingPreTunSSO.Load(); stage != nil {
++		return queueStopLocked()
++	}
+ 	signalStopLocked()
+ 	ctx = withStopSignalLocked(ctx)
+ 	hopt := static.settings()
+diff --git a/v2/hcore/start.go b/v2/hcore/start.go
+index 182d676..87be579 100644
+--- a/v2/hcore/start.go
++++ b/v2/hcore/start.go
+@@ -25,14 +25,14 @@ import (
+ // through CoreInfoListener. The core is started only once it is disconnected: ALREADY_STARTED
+ // when it is started or will be, INSTANCE_NOT_STOPPED while it is stopping.
+ func (s *CoreService) Start(ctx context.Context, in *StartRequest) (*CoreInfoResponse, error) {
+-	return startInBackground(in), nil
++	return startInBackground(in, requestsPreTunSSO(ctx)), nil
+ }
+ 
+ func (s *CoreService) StartService(ctx context.Context, in *StartRequest) (*CoreInfoResponse, error) {
+-	return startInBackground(in), nil
++	return startInBackground(in, false), nil
+ }
+ 
+-func startInBackground(in *StartRequest) *CoreInfoResponse {
++func startInBackground(in *StartRequest, preTun bool) *CoreInfoResponse {
+ 	queue.Lock()
+ 	defer queue.Unlock()
+ 	if startingLocked() {
+@@ -49,7 +49,11 @@ func startInBackground(in *StartRequest) *CoreInfoResponse {
+ 			Message:     "the core can be started only once it is stopped",
+ 		}
+ 	}
+-	queueStartLocked(static.BaseContext, in)
++	ctx := static.BaseContext
++	if preTun && in != nil && in.ConfigPath != "" && in.ConfigContent == "" && !in.EnableRawConfig {
++		ctx = context.WithValue(ctx, preTunSSOKey{}, true)
++	}
++	queueStartLocked(ctx, in)
+ 	return &CoreInfoResponse{CoreState: CoreStates_STARTING, MessageType: MessageType_EMPTY}
+ }
+ 
+@@ -212,8 +216,6 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
+ 	if err := contextErr(ctx); err != nil {
+ 		return cancelledStart(err)
+ 	}
+-	saveLastStartRequest(in)
+-
+ 	Log(LogLevel_DEBUG, LogType_CORE, "Main Service pre start")
+ 	if err := service_manager.OnMainServicePreStart(options); err != nil {
+ 		return errorWrapper(MessageType_ERROR_EXTENSION, err)
+@@ -222,13 +224,21 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
+ 	if err := contextErr(ctx); err != nil {
+ 		return cancelledStart(err)
+ 	}
++	launchOptions, stage, err := preparePreTunSSO(ctx, hopt, options, delegatedProxy)
++	if err != nil {
++		return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
++	}
++	if stage == nil {
++		saveLastStartRequest(in)
++	}
+ 	// what was asked for, before the engine or the auto-redirect fallback changes it
+ 	key := runningConfigKey(ctx, options, delegatedProxy)
+ 	currentBuildConfigPath := filepath.Join(sWorkingPath, "data/current-config.json")
+-	Log(LogLevel_DEBUG, LogType_CORE, "Saving config to ", currentBuildConfigPath)
+-
+-	saveCurrentConfig(ctx, currentBuildConfigPath, *options)
+-	if static.debug.Load() && !protectedRun() {
++	if stage == nil {
++		Log(LogLevel_DEBUG, LogType_CORE, "Saving config to ", currentBuildConfigPath)
++		saveCurrentConfig(ctx, currentBuildConfigPath, *options)
++	}
++	if stage == nil && static.debug.Load() && !protectedRun() {
+ 		pout, err := options.MarshalJSONContext(ctx)
+ 		if err != nil {
+ 			return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
+@@ -257,12 +267,12 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
+ 	if routerMode {
+ 		prepareRouterHost()
+ 	}
+-	engineApplying(options)
++	engineApplying(launchOptions)
+ 	interrupt, releaseInterrupt := startInterrupt(ctx)
+ 	defer releaseInterrupt()
+-	instance, err := newService(serviceContext(ctx), *options, interrupt)
++	instance, err := newService(serviceContext(ctx), *launchOptions, interrupt)
+ 	watch.step("starting the service")
+-	if err != nil && contextErr(ctx) == nil && config.AutoRedirectFailed(options, err) {
++	if stage == nil && err != nil && contextErr(ctx) == nil && config.AutoRedirectFailed(options, err) {
+ 		if routerMode {
+ 			// no router without auto_redirect: the plain TUN breaks the network behind it
+ 			err = config.RouterModeError(err)
+@@ -325,6 +335,26 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
+ 		return errorWrapper(MessageType_START_SERVICE, err)
+ 	}
+ 	static.startedService.Store(instance)
++	if stage != nil {
++		if err := stage.setInstance(instance); err != nil {
++			_, _ = stopLocked()
++			return errorWrapper(MessageType_START_SERVICE, err)
++		}
++		stage.ctx = ctx
++		stage.request = in
++		pendingPreTunSSO.Store(stage)
++		appliedConfig, appliedRequest = nil, nil
++		beat()
++		engineApplied(true)
++		rememberProxyDetails(launchOptions)
++		response, ok := setCoreStatusIf([]CoreStates{CoreStates_STARTING}, CoreStates_WAITING, MessageType_EMPTY, "")
++		if !ok {
++			return &CoreInfoResponse{CoreState: currentCoreState(), MessageType: MessageType_INSTANCE_NOT_STARTED, Message: "start cancelled"}, errStopped
++		}
++		go stage.wait(ctx, key, requestKey)
++		watch.done("waiting for FortiGate browser sign-in before Android VPN")
++		return response, nil
++	}
+ 	appliedConfig, appliedRequest = key, requestKey
+ 	beat() // the heartbeat of this run starts with it (heartbeat.go)
+ 	engineApplied(true)
+diff --git a/v2/hcore/stop.go b/v2/hcore/stop.go
+index 998a04e..884c13d 100644
+--- a/v2/hcore/stop.go
++++ b/v2/hcore/stop.go
+@@ -48,6 +48,7 @@ func queueStopLocked() <-chan operationResult {
+ 
+ // stopLocked stops the core; static.lock must be held.
+ func stopLocked() (*CoreInfoResponse, error) {
++	pendingPreTunSSO.Store(nil)
+ 	watch := newStopwatch("stop")
+ 	stopConnectivityWatcher()
+ 	watch.step("ending the connectivity watcher")

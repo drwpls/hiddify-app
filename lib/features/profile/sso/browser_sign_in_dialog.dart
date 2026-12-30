@@ -30,6 +30,7 @@ class BrowserSignInDialog extends ConsumerStatefulWidget {
     required this.request,
     required this.openProxy,
     this.withdrawn,
+    this.preTunSso = false,
   });
 
   final String title;
@@ -39,6 +40,7 @@ class BrowserSignInDialog extends ConsumerStatefulWidget {
   /// The port of the proxy the page goes through (ProxyRepository.signInProxy), open while it is listened to.
   final Stream<int> Function() openProxy;
   final Future<void>? withdrawn;
+  final bool preTunSso;
 
   /// Whether the platform uses a web view for sign-ins that are not handled externally.
   static bool get embedded => PlatformUtils.isMobile || PlatformUtils.isMacOS;
@@ -83,7 +85,12 @@ class _BrowserSignInDialogState extends ConsumerState<BrowserSignInDialog> with 
     // the gRPC/proxy stream, so backgrounding the app cannot cause the browser to open a second time.
     final external = _external = PlatformUtils.isAndroid ? FortinetBrowserSignIn.fromChallenge(widget.request) : null;
     if (external == null) {
-      _openProxy();
+      if (widget.preTunSso) {
+        // No WebView/proxy fallback for a stage whose only path is the external browser.
+        _error = ref.read(translationsProvider).requireValue.pages.profiles.credentials.browserFailed;
+      } else {
+        _openProxy();
+      }
     } else {
       unawaited(_runExternal(external));
     }

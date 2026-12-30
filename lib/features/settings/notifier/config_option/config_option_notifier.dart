@@ -15,6 +15,7 @@ import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/route_rules/notifier/rules_notifier.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/model/tun_excluded_range.dart';
+import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart' show Provider;
@@ -109,6 +110,10 @@ class ConfigOptionNotifier extends _$ConfigOptionNotifier with AppLogger {
   }
 
   Future<void> _stopAndStart(SingboxConfigOption next) async {
+    if (ref.read(hiddifyCoreServiceProvider).stagedVpnSession) {
+      await ref.read(connectionRepositoryProvider).disconnect(byUser: false).run();
+      return;
+    }
     final startedByUser = ref.read(Preferences.startedByUser.notifier);
     // a widget or the system may have started it; cleared when the user disconnects meanwhile
     await startedByUser.update(true);

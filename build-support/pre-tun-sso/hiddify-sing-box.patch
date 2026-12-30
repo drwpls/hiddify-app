@@ -1,0 +1,311 @@
+diff --git a/daemon/h_hotreload.go b/daemon/h_hotreload.go
+index e64d4e1..dbb0341 100644
+--- a/daemon/h_hotreload.go
++++ b/daemon/h_hotreload.go
+@@ -22,6 +22,17 @@ func (s *StartedService) HotReload(ctx context.Context, options *option.Options)
+ 	return instance.Box().HotReloadWithResult(ctx, newOptions)
+ }
+ 
++// ActivateDeferredTUN uses the same platform options as start, but cannot replace a running endpoint.
++func (s *StartedService) ActivateDeferredTUN(ctx context.Context, options *option.Options, check func() error) error {
++	s.lifecycleAccess.Lock()
++	defer s.lifecycleAccess.Unlock()
++	instance, newOptions, err := s.hotReloadOptions(options)
++	if err != nil {
++		return err
++	}
++	return instance.Box().ActivateDeferredTUN(ctx, newOptions, check)
++}
++
+ // IsTunChanged reports whether options would change the running TUN inbound (see box.IsTunChanged).
+ func (s *StartedService) IsTunChanged(ctx context.Context, options *option.Options) (bool, error) {
+ 	s.lifecycleAccess.Lock()
+diff --git a/h_box_deferred_tun.go b/h_box_deferred_tun.go
+new file mode 100644
+index 0000000..078fe61
+--- /dev/null
++++ b/h_box_deferred_tun.go
+@@ -0,0 +1,49 @@
++package box
++
++import (
++	"context"
++	"errors"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++// ActivateDeferredTUN starts one new TUN without replacing any part of the running box.
++// The caller must close the box if activation fails; an inbound can fail after opening a device.
++// Check is called under the reload lock, after planning but before changing the box.
++func (s *Box) ActivateDeferredTUN(ctx context.Context, options *option.Options, check func() error) error {
++	if check == nil {
++		return errors.New("deferred TUN activation needs an attempt check")
++	}
++	_, err := s.hotReloadWithCheck(ctx, options, func(plan *hotReloadPlan) error {
++		if err := checkDeferredTUN(plan); err != nil {
++			return err
++		}
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		return check()
++	})
++	return err
++}
++
++func checkDeferredTUN(plan *hotReloadPlan) error {
++	changes := plan.result
++	inbounds := changes.Inbounds
++	changes.Inbounds = HotReloadChanges{}
++	if !changes.IsEmpty() || changes.LogLevel || len(inbounds.Created) != 1 || len(inbounds.Removed) != 0 || len(inbounds.Replaced) != 0 {
++		return errors.New("deferred TUN activation may only add one inbound")
++	}
++	var tunCount int
++	var matching bool
++	for _, inbound := range plan.newOptions.Inbounds {
++		if inbound.Type == C.TypeTun {
++			tunCount++
++			matching = matching || inbound.Tag == inbounds.Created[0]
++		}
++	}
++	if tunCount != 1 || !matching {
++		return errors.New("deferred TUN activation must add the only TUN")
++	}
++	return nil
++}
+diff --git a/h_box_deferred_tun_integration_test.go b/h_box_deferred_tun_integration_test.go
+new file mode 100644
+index 0000000..a661b0c
+--- /dev/null
++++ b/h_box_deferred_tun_integration_test.go
+@@ -0,0 +1,58 @@
++package box_test
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/stretchr/testify/require"
++)
++
++type deferredTUNTestInbound struct {
++	inbound.Adapter
++	started *int
++}
++
++func (d *deferredTUNTestInbound) Start(stage adapter.StartStage, _ *adapter.Scope) error {
++	if stage == adapter.StartStateStart {
++		*d.started++
++	}
++	return nil
++}
++
++func (d *deferredTUNTestInbound) Close() error { return nil }
++
++func TestH_DeferredTUNStartsLateAndKeepsExistingOutbound(t *testing.T) {
++	starts := 0
++	inbounds := include.InboundRegistry()
++	inbound.Register(inbounds, C.TypeTun, func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ option.TunInboundOptions) (adapter.Inbound, error) {
++		return &deferredTUNTestInbound{Adapter: inbound.NewAdapter(C.TypeTun, tag), started: &starts}, nil
++	})
++	ctx := box.Context(context.Background(), inbounds, include.OutboundRegistry(), include.EndpointRegistry(),
++		include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry())
++	initial := hParseOptions(t, ctx, `{`+hQuiet+`,"outbounds":[{"type":"direct","tag":"unchanged"}]}`)
++	final := initial
++	final.Inbounds = []option.Inbound{{Tag: "late-tun", Type: C.TypeTun, Options: &option.TunInboundOptions{}}}
++	engine, err := box.New(box.Options{Context: ctx, Options: initial})
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = engine.Close() })
++	require.NoError(t, engine.Start())
++	original, found := engine.Outbound().Outbound("unchanged")
++	require.True(t, found)
++	require.Zero(t, starts)
++	blocked := errors.New("sign-in incomplete")
++	require.ErrorIs(t, engine.ActivateDeferredTUN(ctx, &final, func() error { return blocked }), blocked)
++	require.Zero(t, starts)
++	require.NoError(t, engine.ActivateDeferredTUN(ctx, &final, func() error { return nil }))
++	require.Equal(t, 1, starts)
++	unchanged, found := engine.Outbound().Outbound("unchanged")
++	require.True(t, found)
++	require.Same(t, original, unchanged, "the previous outbound was not replaced")
++}
+diff --git a/h_box_deferred_tun_test.go b/h_box_deferred_tun_test.go
+new file mode 100644
+index 0000000..9557c04
+--- /dev/null
++++ b/h_box_deferred_tun_test.go
+@@ -0,0 +1,40 @@
++package box
++
++import (
++	"testing"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++func TestH_DeferredTUNRejectsChangesOtherThanOneAddedTUN(t *testing.T) {
++	plan := func() hotReloadPlan {
++		return hotReloadPlan{
++			newOptions: option.Options{Inbounds: []option.Inbound{{Tag: "tun", Type: C.TypeTun}}},
++			result:     HotReloadResult{Inbounds: HotReloadChanges{Created: []string{"tun"}}},
++		}
++	}
++	ok := plan()
++	if err := checkDeferredTUN(&ok); err != nil {
++		t.Fatal(err)
++	}
++	for name, change := range map[string]func(*hotReloadPlan){
++		"replace endpoint": func(p *hotReloadPlan) { p.result.Outbounds.Replaced = []string{"fortinet"} },
++		"replace inbound":  func(p *hotReloadPlan) { p.result.Inbounds.Replaced = []string{"mixed"} },
++		"add two inbounds": func(p *hotReloadPlan) { p.result.Inbounds.Created = append(p.result.Inbounds.Created, "mixed") },
++		"DNS change":       func(p *hotReloadPlan) { p.result.DNSRules = true },
++		"log change":       func(p *hotReloadPlan) { p.result.LogLevel = true },
++		"wrong type":       func(p *hotReloadPlan) { p.newOptions.Inbounds[0].Type = C.TypeMixed },
++		"another TUN": func(p *hotReloadPlan) {
++			p.newOptions.Inbounds = append(p.newOptions.Inbounds, option.Inbound{Tag: "old", Type: C.TypeTun})
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			candidate := plan()
++			change(&candidate)
++			if err := checkDeferredTUN(&candidate); err == nil {
++				t.Fatal("unexpectedly allowed a non-add-only TUN transition")
++			}
++		})
++	}
++}
+diff --git a/h_box_hotreload.go b/h_box_hotreload.go
+index 87d34b4..a19b79f 100644
+--- a/h_box_hotreload.go
++++ b/h_box_hotreload.go
+@@ -72,6 +72,10 @@ func (s *Box) HotReload(ctx context.Context, options *option.Options) error {
+ 
+ // HotReloadWithResult is HotReload, also reporting what was changed.
+ func (s *Box) HotReloadWithResult(ctx context.Context, options *option.Options) (HotReloadResult, error) {
++	return s.hotReloadWithCheck(ctx, options, nil)
++}
++
++func (s *Box) hotReloadWithCheck(ctx context.Context, options *option.Options, check func(*hotReloadPlan) error) (HotReloadResult, error) {
+ 	if options == nil {
+ 		return HotReloadResult{}, E.New("missing options")
+ 	}
+@@ -87,6 +91,11 @@ func (s *Box) HotReloadWithResult(ctx context.Context, options *option.Options)
+ 	if !plan.result.IsEmpty() && s.hUsesDerivedOutbounds(options) {
+ 		return HotReloadResult{}, errDerivedOutbounds
+ 	}
++	if check != nil {
++		if err = check(plan); err != nil {
++			return HotReloadResult{}, err
++		}
++	}
+ 	if plan.result.LogLevel {
+ 		s.logFactory.SetLevel(plan.logLevel)
+ 	}
+diff --git a/protocol/openconnect/client.go b/protocol/openconnect/client.go
+index e1f95fa..c7c4ae9 100644
+--- a/protocol/openconnect/client.go
++++ b/protocol/openconnect/client.go
+@@ -352,7 +352,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
+ 		FormEntries:           formEntries,
+ 		Dialer:                outboundDialer,
+ 		ProxiedDialer:         options.Detour.Tag != "",
+-		Logger:                e.logger,
++		Logger:                fortinetAuthLogger{e.logger}, //H keep session tickets out of retry logs
+ 		OnTunnelConfiguration: e.handleTunnelConfiguration,
+ 	}, nil
+ }
+@@ -501,7 +501,7 @@ func (e *Endpoint) readLoop(ctx context.Context) {
+ 			if E.IsClosedOrCanceled(err) || ctx.Err() != nil {
+ 				return
+ 			}
+-			e.logger.Error(E.Cause(err, "client terminated"))
++			e.logger.Error(E.Cause(fortinetAuthErrorForLog(err), "client terminated")) //H
+ 			e.setTerminalError(err)
+ 			return
+ 		}
+diff --git a/protocol/openconnect/h_fortinet_redact.go b/protocol/openconnect/h_fortinet_redact.go
+new file mode 100644
+index 0000000..11342eb
+--- /dev/null
++++ b/protocol/openconnect/h_fortinet_redact.go
+@@ -0,0 +1,29 @@
++package openconnect
++
++import (
++	"context"
++	"errors"
++	"strings"
++
++	"github.com/sagernet/sing/common/logger"
++)
++
++// An HTTP transport error may include the full FortiGate session exchange URL.
++// Do not expose that URL (and its verified SAML session ID) to logs or status.
++func fortinetAuthErrorForLog(err error) error {
++	if err != nil && strings.Contains(err.Error(), "/remote/saml/auth_id?") {
++		return errors.New("FortiGate SAML session exchange request failed")
++	}
++	return err
++}
++
++type fortinetAuthLogger struct{ logger.ContextLogger }
++
++func (l fortinetAuthLogger) DebugContext(ctx context.Context, parts ...any) {
++	for i, value := range parts {
++		if err, ok := value.(error); ok {
++			parts[i] = fortinetAuthErrorForLog(err)
++		}
++	}
++	l.ContextLogger.DebugContext(ctx, parts...)
++}
+diff --git a/protocol/openconnect/h_fortinet_redact_test.go b/protocol/openconnect/h_fortinet_redact_test.go
+new file mode 100644
+index 0000000..9c9c434
+--- /dev/null
++++ b/protocol/openconnect/h_fortinet_redact_test.go
+@@ -0,0 +1,21 @@
++//go:build with_openconnect
++
++package openconnect
++
++import (
++	"errors"
++	"strings"
++	"testing"
++)
++
++func TestH_FortinetSessionIDIsNotLogged(t *testing.T) {
++	const id = "test-opaque-id"
++	protected := fortinetAuthErrorForLog(errors.New(`Get "https://vpn.example.test/remote/saml/auth_id?id=` + id + `": timed out`))
++	if protected == nil || strings.Contains(protected.Error(), id) {
++		t.Fatal("SAML session ID was not removed")
++	}
++	plain := errors.New("unsupported login")
++	if fortinetAuthErrorForLog(plain) != plain {
++		t.Fatal("unrelated error was changed")
++	}
++}
+diff --git a/protocol/openconnect/status.go b/protocol/openconnect/status.go
+index 3ec0d9c..da843d1 100644
+--- a/protocol/openconnect/status.go
++++ b/protocol/openconnect/status.go
+@@ -119,7 +119,7 @@ func (e *Endpoint) notifyStatusUpdatedLocked() {
+ 
+ func (e *Endpoint) setTerminalError(err error) {
+ 	e.statusAccess.Lock()
+-	e.terminalError = terminalErrorText(err) //H
++	e.terminalError = terminalErrorText(fortinetAuthErrorForLog(err)) //H
+ 	e.notifyStatusUpdatedLocked()
+ 	e.statusAccess.Unlock()
+ }

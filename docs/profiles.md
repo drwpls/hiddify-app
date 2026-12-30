@@ -308,6 +308,10 @@ with no profile, or one that is gone, whenever the active profile changes; `boot
   `SignInProxy`, as the connection itself waits for the sign-in; a web view takes that proxy from iOS 17 and macOS 14 on, so
   in VPN mode the page does not load on older ones, and the dialog says so (`oldSystemHint`). A snap has its own `/tmp`, so the
   snap of Chromium gets its profile in `~/snap/chromium/common` (`ChromiumSignIn.profileParent`). On Android read cookies with `sign_in_cookies`: the plugin's `getCookies` cuts a value at its last `=`.
+  The Android pre-TUN test build can defer route capture for an unprotected profile with one direct FortiGate SAML endpoint when started from Home.
+  The core starts without the TUN, and starts that inbound only after the same OpenConnect endpoint accepts the sign-in and reports a live tunnel.
+  The browser uses the phone's normal network during sign-in. A pending attempt is not restored after an Android service restart. This path is not
+  available with a kill switch, an existing block, or Android always-on/lockdown. Disconnect before changing the profile or settings of a staged session.
 - **Security step of the wizard:** only for a type whose `tls` has an `enabled` field. OpenVPN, OpenConnect and MASQUE are always in
   TLS of their own, and the core refuses `enabled` or `utls` there.
 - **IKEv2 links:** the core imports a `zedsecure://` link (the ZedSecure app's: base64url JSON with a name and one

@@ -114,6 +114,49 @@ class BoxService(
          * (always-on, a restart), with no app to start the core: the service starts it.
          */
         const val EXTRA_START_CORE = "com.hiddify.app.START_CORE"
+        internal const val EXTRA_PRE_TUN_SSO = "com.hiddify.app.PRE_TUN_SSO"
+
+        // Main thread only. A queued start intent is not authorization after Stop or Activity destruction.
+        private var requestedPreTunSso: Int? = null
+
+        internal fun canRequestPreTunSso() = current == null && requestedPreTunSso == null &&
+            Settings.serviceClass() == VPNService::class.java && GrpcClientProvider.usesMutualTls &&
+            !KillSwitch.on && !Settings.killSwitchBlocked && VPNService.boundService?.let {
+                !it.blocking && it.allowsPreTunSso()
+            } == true
+
+        internal fun requestPreTunSso(id: Int) { requestedPreTunSso = id }
+
+        internal fun revokePreTunSsoRequest() { requestedPreTunSso = null }
+
+        internal fun preTunSsoReady(id: Int): Boolean = current?.let {
+            it.preTunSsoId == id && it.preTunSsoReady && it.status.value == Status.Starting && it.preTunSsoAllowed()
+        } == true
+
+        internal fun authorizePreTunActivation(id: Int): Boolean {
+            val pending = current ?: return false
+            synchronized(pending.preTunLock) {
+                if (pending.preTunSsoId != id || pending.preTunCancelled || !pending.preTunSsoAllowed()) return false
+                pending.preTunAnswerForwarded = true
+                return true
+            }
+        }
+
+        internal fun cancelPreTunSso(id: Int, abandon: Boolean): Boolean {
+            if (requestedPreTunSso == id) {
+                requestedPreTunSso = null
+                return true
+            }
+            val pending = current ?: return false
+            synchronized(pending.preTunLock) {
+                if (!PreTunSso.canCancel(pending.preTunSsoId, id, pending.preTunOpening && !abandon || pending.preTunCancelled) ||
+                    pending.status.value != Status.Starting) return false
+                pending.preTunCancelled = true
+            }
+            // Don't release a block if a policy changed while the sign-in was open.
+            pending.stopService(byUser = false)
+            return true
+        }
 
         /** In the base folder: the app's options as they are now ([sendStartOptions]). */
         const val START_OPTIONS_FILE = "core_start_options.json"
@@ -140,6 +183,7 @@ class BoxService(
         private fun move() {
             if (MainActivity.uiRunning) return
             val old = current ?: return
+            if (old.stagedSession) return
             if (old.service.javaClass == Settings.serviceClass()) return
             val intent = Intent(Application.application, Settings.serviceClass())
                 .putExtra(EXTRA_START_CORE, true)
@@ -175,6 +219,7 @@ class BoxService(
          * switch then keeps all traffic blocked in between.
          */
         fun stop(byUser: Boolean = true) {
+            revokePreTunSsoRequest()
             Application.application.sendBroadcast(
                     Intent(Action.SERVICE_CLOSE).setPackage(
                             Application.application.packageName
@@ -185,7 +230,49 @@ class BoxService(
 
     }
 
-    var fileDescriptor: ParcelFileDescriptor? = null
+    @Volatile var fileDescriptor: ParcelFileDescriptor? = null
+
+    private val preTunLock = Any()
+    @Volatile private var preTunSsoId: Int? = null
+    private var preTunOpening = false
+    private var preTunCancelled = false
+    private var preTunAnswerForwarded = false
+    private var preTunSsoReady = false // main thread
+    private var stagedSession = false // main thread; not sticky, even after authentication
+    private var preTunWatch: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+
+    private fun preTunSsoAllowed(): Boolean {
+        val vpn = service as? VPNService
+        return PreTunSso.allowed(
+            vpn != null && Settings.serviceClass() == VPNService::class.java, GrpcClientProvider.usesMutualTls, KillSwitch.on,
+            Settings.killSwitchBlocked || vpn?.blocking == true, vpn?.allowsPreTunSso() == true,
+        )
+    }
+
+    /** Called immediately before establish, so a stale browser Cancel cannot stop a completed TUN. */
+    internal fun beforeOpenTun() = synchronized(preTunLock) {
+        if (preTunSsoId != null) {
+            check(PreTunSso.canOpenTun(preTunAnswerForwarded, preTunCancelled, preTunSsoAllowed())) {
+                "Android security policy prevents staged VPN start"
+            }
+            preTunOpening = true
+        }
+    }
+
+    /** Not the control port or core WAITING: only the successful Android establish ends the stage. */
+    internal fun onTunEstablished() {
+        val id = preTunSsoId ?: return
+        GlobalScope.launch(Dispatchers.Main) {
+            if (!PreTunSso.canCommit(preTunSsoId, id, fileDescriptor != null) || status.value != Status.Starting) {
+                return@launch
+            }
+            clearPreTunSso()
+            // This session needs a fresh foreground sign-in if lost. There is no staged restore.
+            status.value = Status.Started
+            notification.show(activeProfileName, R.string.status_started)
+            notification.start(mutualTls = true)
+        }
+    }
 
     private val status = MutableLiveData(Status.Stopped)
     private val binder = ServiceBinder(status)
@@ -318,10 +405,14 @@ class BoxService(
                 // on the main thread, where a stop sets Stopping and cancels this start: either
                 // the stop came first and this start ends here, or Started comes before Stopping
                 coroutineContext.ensureActive()
-                status.value = Status.Started
-                notification.show(activeProfileName, R.string.status_started)
+                if (preTunSsoId != null) {
+                    preTunSsoReady = true
+                } else {
+                    status.value = Status.Started
+                    notification.show(activeProfileName, R.string.status_started)
+                }
             }
-            notification.start(mutualTls = grpcSetupMode == 2)
+            if (preTunSsoId == null) notification.start(mutualTls = grpcSetupMode == 2)
             return null
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -368,6 +459,7 @@ class BoxService(
     private var startedCore = false
 
     suspend fun serviceReload0() {
+        if (preTunSsoId != null) return
         notification.close()
         status.postValue(Status.Starting)
         // the kill switch: nothing goes out around the tunnel while the core starts again
@@ -425,7 +517,7 @@ class BoxService(
     /** The core stopped by itself: the service goes down with it, and tells why. Main thread. */
     private fun coreStopped(message: String?) {
         // a start still running reports its own failure; a stop under way is already going down
-        if (status.value != Status.Started) return
+        if (status.value != Status.Started && !(preTunSsoReady && status.value == Status.Starting)) return
         Log.w(TAG, "the core stopped by itself: $message")
         status.value = Status.Stopping
         notification.stopping()
@@ -455,6 +547,10 @@ class BoxService(
         status.value = Status.Stopping
         notification.stopping()
         val start = startJob
+        val pendingSso = synchronized(preTunLock) {
+            if (preTunSsoId != null) preTunCancelled = true
+            preTunSsoId != null
+        }
         GlobalScope.launch(Dispatchers.IO) {
             // Before anything that takes time: if Android ends the process during the stop, its
             // restart of the service must not connect again (Settings.startedByUser). A stop of the
@@ -467,7 +563,7 @@ class BoxService(
             // The job first: the start sees the stop, not a failure, when the core gives it up.
             if (start != null) {
                 start.cancel()
-                if (!start.isCompleted) {
+                if (pendingSso || !start.isCompleted) {
                     runCatching { coreCancelStart() }.onFailure { Log.e(TAG, "cancelling the start", it) }
                 }
                 start.join()
@@ -526,6 +622,8 @@ class BoxService(
                 }
             }
             status.value = Status.Stopped
+            clearPreTunSso()
+            stagedSession = false
             if (current === this@BoxService) current = null
             modeWatch?.let { Settings.unwatch(it) }
             modeWatch = null
@@ -573,6 +671,35 @@ class BoxService(
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
     internal fun onStartCommand(intent: Intent?): Int {
+        // Tile/widget/system or duplicate requests are not allowed to make a pending stage sticky.
+        if (stagedSession) {
+            if (preTunSsoId != null && intent?.action == android.net.VpnService.SERVICE_INTERFACE) {
+                stopService(byUser = false)
+            }
+            return PreTunSso.startMode(staged = true)
+        }
+        val stagedId = intent?.getIntExtra(EXTRA_PRE_TUN_SSO, 0)?.takeIf { it > 0 }
+        if (stagedId != null) {
+            val authorized = requestedPreTunSso == stagedId
+            if (authorized) requestedPreTunSso = null
+            if (!authorized || current != null || status.value != Status.Stopped ||
+                intent?.getBooleanExtra(EXTRA_START_CORE, true) != false || !preTunSsoAllowed()) {
+                // An existing connection or block is not this request's to touch.
+                if (status.value == Status.Stopped && (service as? VPNService)?.blocking != true) {
+                    notification.show(activeProfileName, R.string.status_starting)
+                    binder.broadcast { it.onServiceAlert(Alert.StartService.ordinal, "Android policy prevents staged VPN start") }
+                    notification.close()
+                    service.stopSelf()
+                }
+                return PreTunSso.startMode(staged = current == null)
+            }
+            synchronized(preTunLock) { preTunSsoId = stagedId }
+            stagedSession = true
+            Settings.startedByUser = false
+            preTunWatch = Settings.watchWidgetTap {
+                if (preTunSsoId != null && !preTunSsoAllowed()) stopService(byUser = false)
+            }
+        }
         // No intent: Android started the sticky service again after it ended the process (see
         // StartCommand). The user stopped it meanwhile: run nothing. Not a foreground start,
         // so it can end without startForeground. A block of the kill switch comes back instead.
@@ -644,8 +771,8 @@ class BoxService(
         }
         status.value = Status.Starting
         userStopped = false
-        // a start takes the block over: it puts its own up while the core starts
-        Settings.killSwitchBlocked = false
+        // A normal start takes the block over. A staged attempt may never clear it.
+        if (stagedId == null) Settings.killSwitchBlocked = false
         current = this
         if (modeWatch == null) modeWatch = Settings.watchServiceMode { move() }
 
@@ -655,15 +782,32 @@ class BoxService(
         killSwitchWatch?.let { Settings.unwatch(it) }
         killSwitchWatch = null
         startJob = GlobalScope.launch(Dispatchers.IO) {
-            Settings.startedByUser = true
-            // the kill switch: nothing goes out around the tunnel while the core starts
-            if (KillSwitch.on && service is VPNService) service.blockAll()
+            if (stagedId == null) {
+                Settings.startedByUser = true
+                // the kill switch: nothing goes out around the tunnel while the core starts
+                if (KillSwitch.on && service is VPNService) service.blockAll()
+            } else if (!preTunSsoAllowed()) {
+                teardown(StartFailure(Alert.StartService, "Android policy prevents staged VPN start"))
+                return@launch
+            }
             initialize()
             startedCore = startCore
             if (startCore) moveOffTakenPort()
             startService(startCore)?.let { teardown(it) }
         }
-        return StartCommand.forStart(Status.Stopped)
+        return PreTunSso.startMode(staged = stagedId != null)
+    }
+
+    private fun clearPreTunSso() {
+        preTunWatch?.let { Settings.unwatch(it) }
+        preTunWatch = null
+        preTunSsoReady = false
+        synchronized(preTunLock) {
+            preTunSsoId = null
+            preTunOpening = false
+            preTunCancelled = false
+            preTunAnswerForwarded = false
+        }
     }
 
     private fun registerReceiver() {
@@ -731,6 +875,7 @@ class BoxService(
     }
 
     fun onDestroy() {
+        if (preTunSsoId != null && status.value == Status.Starting) stopService(byUser = false)
         status.removeObserver(widgetObserver)
         status.removeObserver(stateObserver)
         // Android can destroy the service without a stop: a later end of the process says so

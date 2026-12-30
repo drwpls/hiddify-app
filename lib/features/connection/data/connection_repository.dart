@@ -38,7 +38,12 @@ abstract interface class ConnectionRepository {
 
   /// Whether the core is applying a new config without a restart; the connection stays up
   /// (watchConnectionStatus keeps reporting it as connected).
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit);
+  TaskEither<ConnectionFailure, Unit> connect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  });
+
   /// [byUser] false when the app connects again right after: the kill switch's firewall stays.
   TaskEither<ConnectionFailure, Unit> disconnect({bool byUser = true});
 
@@ -115,12 +120,21 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   /// administrator prompt (or stopped waiting for it), the choice is offered again instead of an
   /// error, so they can try again or switch to system proxy mode.
   @override
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) => setup().flatMap(
+  TaskEither<ConnectionFailure, Unit> connect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  }) => setup().flatMap(
     (_) => TaskEither(() async {
       while (true) {
         _vpnChoiceShown = false;
         _adminRefused = false;
-        final result = await _connectOnce(activeProfile, disableMemoryLimit).run();
+        final result = await _connectWith(
+          activeProfile,
+          disableMemoryLimit,
+          singbox.stopRequests,
+          fromHomeConnect: fromHomeConnect,
+        ).run();
         if (result.isRight() || !_vpnChoiceShown || !_adminRefused) return result;
         loggy.info("administrator permission was not given, offering the choice again");
       }
@@ -134,33 +148,38 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
     return TaskEither.of(unit);
   }
 
-  TaskEither<ConnectionFailure, Unit> _connectOnce(ProfileEntity activeProfile, bool disableMemoryLimit) =>
-      TaskEither(() => _connectWith(activeProfile, disableMemoryLimit, singbox.stopRequests).run());
-
-  TaskEither<ConnectionFailure, Unit> _connectWith(ProfileEntity activeProfile, bool disableMemoryLimit, int stops) =>
+  TaskEither<ConnectionFailure, Unit> _connectWith(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit,
+    int stops, {
+    required bool fromHomeConnect,
+  }) =>
       TaskEither<ConnectionFailure, Unit>.tryCatch(() async {
-        // Android: the app's own port must be free, or the core fails the whole start
-        await ensureAppProxyPortFree(ref);
-        return unit;
-      }, ConnectionFailure.unexpected).flatMap((_) => applyConfigOption(activeProfile)).flatMap(
-        (_) => _unlessStopped(
-          stops,
-          () =>
-            TaskEither.tryCatch(() async {
-              await _prepareAdminBgService(activeProfile);
-              return unit;
-            }, (err, st) => err is ConnectionFailure ? err : ConnectionFailure.unexpected(err, st)).flatMap(
-              (_) => _unlessStopped(
-                stops,
-                () => singbox.start(
-                  profilePathResolver.file(activeProfile.id).path,
-                  activeProfile.name,
-                  disableMemoryLimit,
-                ),
-              ),
+            // Android: the app's own port must be free, or the core fails the whole start
+            await ensureAppProxyPortFree(ref);
+            return unit;
+          }, ConnectionFailure.unexpected)
+          .flatMap((_) => applyConfigOption(activeProfile))
+          .flatMap(
+            (_) => _unlessStopped(
+              stops,
+              () =>
+                  TaskEither.tryCatch(() async {
+                    await _prepareAdminBgService(activeProfile);
+                    return unit;
+                  }, (err, st) => err is ConnectionFailure ? err : ConnectionFailure.unexpected(err, st)).flatMap(
+                    (_) => _unlessStopped(
+                      stops,
+                      () => singbox.start(
+                        profilePathResolver.file(activeProfile.id).path,
+                        activeProfile.name,
+                        disableMemoryLimit,
+                        fromHomeConnect: fromHomeConnect,
+                      ),
+                    ),
+                  ),
             ),
-        ),
-      );
+          );
 
   /// Modes A/B/C: ask fg core (Win/Linux) or native tunnel-service status (macOS), show consent.
   Future<void> _prepareAdminBgService(ProfileEntity profile) async {

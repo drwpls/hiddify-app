@@ -83,6 +83,8 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   final _managedStatus = BehaviorSubject<CoreStatus>.seeded(const CoreStatus.stopped());
   ClientChannel? _fgChannel;
   ClientChannel? _bgChannel;
+  ClientChannel? _stagedChannel;
+  CoreClient? _stagedClient;
 
   bool _isMtlsMode(int mode) => mode == 1 || mode == 2;
 
@@ -94,6 +96,7 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   Future<void> dispose() async {
     await _nativeStatusSubscription?.cancel();
     _nativeStatusSubscription = null;
+    await releaseStagedVpnClient();
     await Future.wait([?_fgChannel?.shutdown(), ?_bgChannel?.shutdown()]);
   }
 
@@ -252,6 +255,71 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     // nothing is passed to the platform: the core and the platform service read the same identity
     // from the private storage
     return mtls;
+  }
+
+  @override
+  Future<bool> canStageVpnStart() async =>
+      PlatformUtils.isAndroid && _useMtls && (await methodChannel.invokeMethod<bool>('can_stage_vpn_start') ?? false);
+
+  @override
+  Future<CoreStatus> setupStagedVpnStart(String path, String name, int id, bool Function() cancelled) async {
+    if (!PlatformUtils.isAndroid || !_useMtls) return const CoreStatus.stopped();
+    // Unlike an ordinary start, do not stop a previous service or release its block.
+    await _freeBackgroundPort();
+    if (cancelled()) return const CoreStatus.stopped();
+    try {
+      final accepted = await methodChannel.invokeMethod<bool>('start', {
+        'path': path,
+        'name': name,
+        'grpcPort': portBack,
+        'startBg': true,
+        'debug': _debug,
+        'preTunSso': id,
+      });
+      if (accepted == true) {
+        final deadline = DateTime.now().add(const Duration(seconds: 20));
+        while (!cancelled() && DateTime.now().isBefore(deadline)) {
+          if (await methodChannel.invokeMethod<bool>('staged_vpn_start_ready', {'id': id}) == true) {
+            // Opening the browser backgrounds Flutter. Resume replaces the normal clients, not
+            // this attempt's authentication/control stream on the same mTLS listener.
+            _stagedChannel = ClientChannel(
+              '127.0.0.1',
+              port: portBack,
+              options: ChannelOptions(credentials: _credentials),
+            );
+            _stagedClient = CoreClient(_stagedChannel!);
+            _isBgClientAvailable = true;
+            return const CoreStatus.started(); // control plane only; native still reports Starting
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        await cancelStagedVpnStart(id);
+        if (cancelled()) return const CoreStatus.stopped();
+      }
+    } on PlatformException catch (e) {
+      loggy.warning('Android staged service setup failed: ${e.code}');
+      await cancelStagedVpnStart(id);
+    }
+    return const CoreStatus.stopped(alert: CoreAlert.startService, message: 'Android did not stage the VPN start');
+  }
+
+  @override
+  CoreClient get stagedVpnClient => _stagedClient!;
+
+  @override
+  Future<bool> authorizeStagedVpnActivation(int id) async =>
+      await methodChannel.invokeMethod<bool>('authorize_staged_vpn_activation', {'id': id}) ?? false;
+
+  @override
+  Future<bool> cancelStagedVpnStart(int id, {bool abandon = false}) async =>
+      await methodChannel.invokeMethod<bool>('cancel_staged_vpn_start', {'id': id, 'abandon': abandon}) ?? false;
+
+  @override
+  Future<void> releaseStagedVpnClient() async {
+    final channel = _stagedChannel;
+    _stagedChannel = null;
+    _stagedClient = null;
+    await channel?.shutdown();
   }
 
   @override

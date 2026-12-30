@@ -17,6 +17,8 @@ import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hiddify/features/proxy/model/proxy_entity.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
+import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
+import 'package:hiddify/hiddifycore/pre_tun_sso.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
@@ -89,9 +91,23 @@ class OvpnPrompt extends _$OvpnPrompt with AppLogger {
 
   /// The form shown now, and what closes its dialog when its login is gone.
   ({OvpnAnswerNeed need, Completer<void> withdrawn})? _open;
+  PreTunSsoChallenge? _stagedShown;
+  Completer<void>? _stagedWithdrawn;
 
   @override
   void build() {
+    final core = ref.read(hiddifyCoreServiceProvider);
+    final staged = core.stagedChallenges.listen((challenge) {
+      if (challenge == null) {
+        final withdrawn = _stagedWithdrawn;
+        if (withdrawn != null && !withdrawn.isCompleted) withdrawn.complete();
+        _stagedShown = null;
+      } else if (_stagedShown?.attempt != challenge.attempt ||
+          _stagedShown?.proxy.authChallenge.id != challenge.proxy.authChallenge.id) {
+        unawaited(_askStagedBrowser(challenge));
+      }
+    });
+    ref.onDispose(() => unawaited(staged.cancel()));
     ref.listen(serviceRunningProvider, (previous, next) {
       if (previous != next && next == false) {
         _asked.clear();
@@ -100,6 +116,30 @@ class OvpnPrompt extends _$OvpnPrompt with AppLogger {
       }
     });
     ref.listen(mainOutboundsNotifierProvider, (_, next) => _check(next.value));
+  }
+
+  Future<void> _askStagedBrowser(PreTunSsoChallenge challenge) async {
+    final previous = _stagedWithdrawn;
+    if (previous != null && !previous.isCompleted) previous.complete();
+    final withdrawn = _stagedWithdrawn = Completer<void>();
+    _stagedShown = challenge;
+    final core = ref.read(hiddifyCoreServiceProvider);
+    final t = ref.read(translationsProvider).requireValue;
+    final proxy = challenge.proxy;
+    final answer = await ref
+        .read(dialogNotifierProvider.notifier)
+        .show<AuthBrowserResult>(
+          BrowserSignInDialog(
+            title: vpnSignInTitle(t, VpnServer.openconnect),
+            name: proxy.tagDisplay.isEmpty ? proxy.tag : proxy.tagDisplay,
+            request: proxy.authChallenge.browser,
+            openProxy: () => const Stream.empty(),
+            withdrawn: withdrawn.future,
+            preTunSso: true,
+          ),
+          barrierDismissible: false,
+        );
+    if (!withdrawn.isCompleted) await core.finishStagedBrowser(challenge, answer);
   }
 
   void _check(OutboundGroupList? list) {

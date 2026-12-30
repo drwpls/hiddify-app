@@ -258,17 +258,20 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
   }
 
-  Future<void> toggleConnection() async {
+  Future<void> toggleConnection({bool fromHomeConnect = false}) async {
     final haptic = ref.read(hapticServiceProvider.notifier);
     if (state case AsyncError()) {
       await haptic.lightImpact();
-      await _connect();
+      await _connect(fromHomeConnect: fromHomeConnect);
     } else if (state case AsyncData(:final value)) {
       switch (value) {
         case Disconnected():
           await haptic.lightImpact();
-          await ref.read(Preferences.startedByUser.notifier).update(true);
-          await _connect();
+          // Android's service records this for ordinary starts. Staged sessions cannot be restored.
+          if (!fromHomeConnect || !PlatformUtils.isAndroid) {
+            await ref.read(Preferences.startedByUser.notifier).update(true);
+          }
+          await _connect(fromHomeConnect: fromHomeConnect);
         // the core cancels a start or a hot reload that a stop comes after, so a stop is always
         // allowed, however early
         case Connected() || Waiting() || NoAvailableProxies() || Connecting() || HotReloading():
@@ -300,6 +303,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   /// changes nothing then, and an OpenVPN client its server refused for good stays as it is.
   Future<void> reconnect(ProfileEntity? profile, {bool restart = false}) async {
     if (!_isUpOrConnecting) return;
+    if (_stagedVpnSession) {
+      // No automatic start or reload can reuse the foreground opt-in.
+      await _disconnect(byUser: false);
+      return;
+    }
     if (profile == null) {
       loggy.info("no active profile, disconnecting");
       return _disconnect();
@@ -311,6 +319,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       await Future.any([if (_singleStart.isRunning) _singleStart.ended, _stateChange()]);
       if (wish != _wishes || epoch != _connectEpoch) return loggy.debug("reconnect replaced by a newer wish");
     }
+    if (_stagedVpnSession) return _disconnect(byUser: false);
     if (_failedForWish) {
       _failedForWish = false;
       _restartWished = false;
@@ -343,6 +352,8 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
 
   bool get _isUpOrConnecting =>
       _singleStart.isRunning || (state.hasValue && !state.hasError && (state.value!.isRunning || state.value is Connecting));
+
+  bool get _stagedVpnSession => PlatformUtils.isAndroid && ref.read(hiddifyCoreServiceProvider).stagedVpnSession;
 
   Completer<void>? _changed;
 
@@ -404,7 +415,12 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   /// Returns the failure when this call's connect failed, null otherwise. With [reportFailure]
   /// off, a failure shows no dialog and keeps the user's intent to connect, so a retry can follow.
   /// [showWindowOnFailure] brings the window to the front before the error dialog.
-  Future<ConnectionFailure?> _connect({bool reportFailure = true, bool showWindowOnFailure = false}) async {
+  Future<ConnectionFailure?> _connect({
+    bool reportFailure = true,
+    bool showWindowOnFailure = false,
+    bool fromHomeConnect = false,
+  }) async {
+    if (PlatformUtils.isAndroid && ref.read(hiddifyCoreServiceProvider).stagingVpnStart) return null;
     // UI can show Disconnected while a native start is still blocked on the macOS
     // serial queue. Stacking another start made that worse; cancel once, then retry.
     if (_singleStart.isRunning && (state.value is Disconnected || _singleStart.isStale)) {
@@ -419,7 +435,12 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     final epoch = _connectEpoch;
     ConnectionFailure? failure;
     final ignored = await _singleStart.run(() async {
-      failure = await _connectThrottled(epoch, reportFailure: reportFailure, showWindowOnFailure: showWindowOnFailure);
+      failure = await _connectThrottled(
+        epoch,
+        reportFailure: reportFailure,
+        showWindowOnFailure: showWindowOnFailure,
+        fromHomeConnect: fromHomeConnect,
+      );
       return false;
     }, onIgnored: true);
     if (ignored) {
@@ -446,6 +467,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     int epoch, {
     required bool reportFailure,
     bool showWindowOnFailure = false,
+    bool fromHomeConnect = false,
   }) async {
     final activeProfile = await ref.read(activeProfileProvider.future);
     if (activeProfile == null) {
@@ -475,7 +497,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       paths,
       profiles,
       t,
-    ).flatMap((_) => _connectionRepo.connect(activeProfile, disableMemoryLimit));
+    ).flatMap((_) => _connectionRepo.connect(activeProfile, disableMemoryLimit, fromHomeConnect: fromHomeConnect));
     await connect.mapLeft((ConnectionFailure err) async {
       if (epoch != _connectEpoch) return;
       if (wish != _wishes) {
@@ -534,7 +556,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     return left(ConnectionFailure.missingConfig(t, reason));
   });
 
-  Future<void> _disconnect() async {
+  Future<void> _disconnect({bool byUser = true}) async {
     // Free a stuck connect lock so the next tap can start again.
     _connectEpoch++;
     _singleStart.reset();
@@ -544,7 +566,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     // button would hold green "connected" until then. Mirror connect: show
     // disconnecting from the tap.
     state = const AsyncData(Disconnecting());
-    await _connectionRepo.disconnect().mapLeft((err) {
+    await _connectionRepo.disconnect(byUser: byUser).mapLeft((err) {
       loggy.warning("error disconnecting", err);
       ref
           .read(dialogNotifierProvider.notifier)

@@ -345,8 +345,10 @@ Future<String> _reloadCore(
     if (changed.messageType != MessageType.EMPTY) {
       throw StateError('options: ${changed.messageType} ${changed.message}');
     }
-    if (!restart && await hotReloadCore(client, coreStartRequest(path, profile.name, disableMemoryLimit))) {
-      return 'reloaded';
+    if (!restart) {
+      final decision = await hotReloadCore(client, coreStartRequest(path, profile.name, disableMemoryLimit));
+      if (decision == HotReloadDecision.applied) return 'reloaded';
+      if (decision == HotReloadDecision.forbidden) return 'saved, disconnect before the next connection';
     }
     // the answer is not the outcome: the restart's start can still fail, reported on the status
     // (it has a limit of its own: a large profile starts slower than the calls above answer)

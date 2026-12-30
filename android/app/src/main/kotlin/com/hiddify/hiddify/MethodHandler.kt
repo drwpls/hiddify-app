@@ -88,12 +88,16 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                 scope.launch {
                     result.answer(call.method) {
                         val args = call.arguments as Map<*, *>
+                        val preTunSso = args["preTunSso"] as? Int
+                        val mainActivity = MainActivity.instance
+                        if (preTunSso != null && !BoxService.canRequestPreTunSso()) return@answer false
                         Settings.activeConfigPath = args["path"] as String? ?: ""
                         Settings.activeProfileName = args["name"] as String? ?: ""
                         Settings.debugMode = args["debug"] as Boolean? ?: false
                         Settings.grpcServiceModePort = args["grpcPort"] as Int
 
-                        val mainActivity = MainActivity.instance
+                        // A foreground staged start never stops or replaces a running service.
+                        if (preTunSso != null) return@answer mainActivity.startService(preTunSso)
                         // Quick disconnect→connect used to call start while status was still
                         // Stopping; onStartCommand then no-ops and the core's setup races close.
                         suspend fun awaitStatus(target: Status, maxTries: Int = 50): Boolean {
@@ -128,6 +132,8 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                 scope.launch {
                     result.answer(call.method) {
                         val mainActivity = MainActivity.instance
+                        mainActivity.cancelPendingStart()
+                        BoxService.revokePreTunSsoRequest()
                         val byUser = call.argument<Boolean>("byUser") ?: true
                         when (mainActivity.serviceStatus.value) {
                             Status.Stopped, null -> {
@@ -159,8 +165,18 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                 }
             }
 
+            "can_stage_vpn_start" -> result.success(BoxService.canRequestPreTunSso())
+            "staged_vpn_start_ready" -> result.success(
+                call.argument<Int>("id")?.let { BoxService.preTunSsoReady(it) } == true,
+            )
+            "cancel_staged_vpn_start" -> result.success(
+                call.argument<Int>("id")?.let { BoxService.cancelPreTunSso(it, call.argument<Boolean>("abandon") == true) } == true,
+            )
+            "authorize_staged_vpn_activation" -> result.success(
+                call.argument<Int>("id")?.let { BoxService.authorizePreTunActivation(it) } == true,
+            )
+
             else -> result.notImplemented()
         }
     }
 }
-

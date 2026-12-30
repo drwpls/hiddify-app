@@ -219,7 +219,7 @@ class ConnectionButton extends HookConsumerWidget {
       return;
     }
     if (await dialogs.showExperimentalFeatureNotice()) {
-      await ref.read(connectionNotifierProvider.notifier).toggleConnection();
+      await ref.read(connectionNotifierProvider.notifier).toggleConnection(fromHomeConnect: true);
     }
   }
 }

@@ -183,7 +183,11 @@ class _Connection implements ConnectionRepository {
   Stream<ConnectionStatus> watchConnectionStatus() => status.stream;
 
   @override
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) => _start('connect');
+  TaskEither<ConnectionFailure, Unit> connect(
+    ProfileEntity activeProfile,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  }) => _start('connect');
 
   @override
   TaskEither<ConnectionFailure, Unit> reconnect(

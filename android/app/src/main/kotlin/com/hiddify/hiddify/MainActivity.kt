@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.hiddify.hiddify.bg.BoxService
 import com.hiddify.hiddify.bg.ServiceConnection
@@ -84,12 +85,17 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     // completes it exactly once: true once the service is asked to start, false once it
     // cannot start (the reason goes out separately as a service alert). Main thread only.
     private var pendingStart: CompletableDeferred<Boolean>? = null
+    private var pendingPreTunSso: Int? = null
+    private var stagedSsoOwned: Int? = null
 
     /** Returns only after the permission dialogs are answered: true if the service was asked to start. */
     @SuppressLint("NewApi")
-    suspend fun startService(): Boolean = withContext(Dispatchers.Main) {
+    suspend fun startService(preTunSso: Int? = null): Boolean = withContext(Dispatchers.Main) {
         // A second start while the dialogs are open waits for them instead of opening more.
-        pendingStart?.let { return@withContext it.await() }
+        pendingStart?.let { return@withContext if (preTunSso == pendingPreTunSso) it.await() else false }
+        if (preTunSso != null && (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                !BoxService.canRequestPreTunSso())) return@withContext false
+        pendingPreTunSso = preTunSso
         val start = CompletableDeferred<Boolean>().also { pendingStart = it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ServiceNotification.checkPermission()) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -102,15 +108,22 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     private fun finishStart(started: Boolean) {
         pendingStart?.complete(started)
         pendingStart = null
+        pendingPreTunSso = null
+    }
+
+    fun cancelPendingStart() {
+        if (pendingPreTunSso != null) finishStart(false)
     }
 
     private fun startService0() {
+        val attempt = pendingStart ?: return
+        val preTunSso = pendingPreTunSso
         lifecycleScope.launch(Dispatchers.IO) {
             if (Settings.rebuildServiceMode()) {
                 connection.reconnect()
             }
             if (Settings.serviceMode == ServiceMode.VPN) {
-                if (prepare()) {
+                if (prepare(attempt)) {
                     return@launch
                 }
             }
@@ -118,17 +131,29 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
             val intent = Intent(Application.application, Settings.serviceClass())
                 .putExtra(BoxService.EXTRA_START_CORE, false)
             withContext(Dispatchers.Main) {
+                if (pendingStart !== attempt) return@withContext
+                if (preTunSso != null) {
+                    if (!BoxService.canRequestPreTunSso()) {
+                        finishStart(false)
+                        return@withContext
+                    }
+                    intent.putExtra(BoxService.EXTRA_PRE_TUN_SSO, preTunSso)
+                    BoxService.requestPreTunSso(preTunSso)
+                }
                 val started = runCatching { ContextCompat.startForegroundService(this@MainActivity, intent) }
                     .onFailure { onServiceAlert(Alert.StartService, it.message) }
                     .isSuccess
-                if (started) Settings.startedByUser = true
+                if (started && preTunSso == null) Settings.startedByUser = true
+                if (started && preTunSso != null) stagedSsoOwned = preTunSso
+                if (!started && preTunSso != null) BoxService.revokePreTunSsoRequest()
                 finishStart(started)
             }
         }
     }
 
     /** True when the start cannot go on now: the VPN dialog is open, or preparing failed. */
-    private suspend fun prepare() = withContext(Dispatchers.Main) {
+    private suspend fun prepare(attempt: CompletableDeferred<Boolean>) = withContext(Dispatchers.Main) {
+        if (pendingStart !== attempt) return@withContext true
         try {
             val intent = VpnService.prepare(this@MainActivity)
             if (intent != null) {
@@ -173,6 +198,8 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     override fun onDestroy() {
+        cancelPendingStart()
+        stagedSsoOwned?.let { BoxService.cancelPreTunSso(it, abandon = true) }
         connection.disconnect()
         super.onDestroy()
     }

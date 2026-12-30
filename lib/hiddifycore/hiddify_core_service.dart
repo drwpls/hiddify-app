@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
@@ -24,6 +25,7 @@ import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart
 import 'package:hiddify/hiddifycore/grpc_errors.dart';
 import 'package:hiddify/hiddifycore/grpc_stream_cancel.dart';
 import 'package:hiddify/hiddifycore/init_signal.dart';
+import 'package:hiddify/hiddifycore/pre_tun_sso.dart';
 import 'package:hiddify/singbox/model/core_status.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
@@ -38,18 +40,21 @@ StartRequest coreStartRequest(String path, String name, bool disableMemoryLimit,
 
 final _reloadLog = appLogger('core reload');
 
-/// Hot reloads the core behind [client], which keeps it (and its connections) running. False when
-/// the core can not (e.g. the TUN inbound changed) or the hot reload failed: the caller restarts
-/// it then. The app ([HiddifyCoreService.reload]) and the widget's background tap use it.
-Future<bool> hotReloadCore(CoreClient client, StartRequest request) async {
+enum HotReloadDecision { applied, restart, forbidden }
+
+/// An ordinary failure may be followed by Restart, but doing that to staged SSO would
+/// replace a foreground-authenticated attempt with a non-interactive start.
+Future<HotReloadDecision> hotReloadCore(CoreClient client, StartRequest request) async {
   try {
     final res = await client.hotReload(request);
-    if (res.messageType == MessageType.EMPTY) return true;
+    if (res.message == preTunSsoReloadRefused) return HotReloadDecision.forbidden;
+    if (res.messageType == MessageType.EMPTY) return HotReloadDecision.applied;
     _reloadLog.info("hot reload not applied, restarting: ${res.messageType} ${res.message}");
   } on GrpcError catch (e) {
+    if (e.message == preTunSsoReloadRefused) return HotReloadDecision.forbidden;
     _reloadLog.warning("hot reload failed, restarting: $e");
   }
-  return false;
+  return HotReloadDecision.restart;
 }
 
 class HiddifyCoreService with InfraLogger {
@@ -557,7 +562,208 @@ class HiddifyCoreService with InfraLogger {
     }),
   );
 
-  TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
+  int? _stagedStart;
+  bool get stagingVpnStart => _stagedStart != null;
+  bool _stagedSessionRunning = false;
+  bool get stagedVpnSession => stagingVpnStart || _stagedSessionRunning;
+  final _stagedChallenge = BehaviorSubject<PreTunSsoChallenge?>.seeded(null);
+  Stream<PreTunSsoChallenge?> get stagedChallenges => _stagedChallenge.stream;
+
+  Future<String?> _preTunSsoOffer(String path) async {
+    final options = _sentOptions;
+    if (!PlatformUtils.isAndroid ||
+        options == null ||
+        !options.enableTun ||
+        options.killSwitch ||
+        options.routerMode ||
+        options.combineNetworks)
+      return null;
+    try {
+      if (!await core.canStageVpnStart()) return null;
+      // Parse can write to configPath. Supplying only its input path makes this read-only.
+      final parsed = await _onFront(
+        (client) => client.parse(
+          ParseRequest(tempPath: path),
+          options: CallOptions(timeout: const Duration(seconds: 5)),
+        ),
+      );
+      if (parsed.responseCode != ResponseCode.OK || parsed.protection != Protection.PROTECTION_NONE) return null;
+      return fortinetSsoTag(parsed.content);
+    } catch (_) {
+      return null; // No stage offer; the ordinary start reports any config error as before.
+    }
+  }
+
+  /// A browser result belongs to this exact attempt and challenge, never to the active profile in general.
+  Future<void> finishStagedBrowser(PreTunSsoChallenge challenge, AuthBrowserResult? browser) async {
+    final active = _stagedChallenge.valueOrNull;
+    final id = challenge.proxy.authChallenge.id;
+    final attempt = challenge.attempt;
+    if (_stagedStart != attempt || active?.proxy.tag != challenge.proxy.tag || active?.proxy.authChallenge.id != id) {
+      return;
+    }
+    if (browser == null) {
+      await _cancelStagedVpnStart(attempt);
+      return;
+    }
+    // Capture the client for this attempt before awaiting native authorization.
+    final client = core.stagedVpnClient;
+    try {
+      if (!await core.authorizeStagedVpnActivation(attempt) || _stagedStart != attempt) {
+        await _cancelStagedVpnStart(attempt, abandon: true);
+        return;
+      }
+      final reply = await client.answerAuthChallenge(
+        AnswerAuthChallengeRequest(tag: challenge.proxy.tag, id: id, browser: browser),
+        options: CallOptions(timeout: const Duration(seconds: 5)),
+      );
+      if (reply.code == ResponseCode.OK) return;
+    } catch (_) {
+      // The reply and exception may contain the callback URL. Never log either.
+    }
+    await _cancelStagedVpnStart(attempt, abandon: true);
+  }
+
+  Future<void> _cancelStagedVpnStart(int attempt, {bool abandon = false}) async {
+    try {
+      await core.cancelStagedVpnStart(attempt, abandon: abandon);
+    } on PlatformException {
+      // Native activity destruction also abandons its attempt.
+    } on MissingPluginException {
+      // The method channel was detached with the activity.
+    }
+  }
+
+  Future<void> _watchStagedChallenge(CoreClient client, String tag, int attempt, Completer<void> done) async {
+    while (!done.isCompleted) {
+      final call = client.outboundsInfo(Empty());
+      final stream = call.cancelOnUnsubscribe;
+      final ended = Completer<void>();
+      final sub = stream.listen(
+        (list) {
+          if (done.isCompleted) return;
+          final items = [
+            for (final group in list.items) ...group.items,
+            if (list.hasChainHop()) list.chainHop,
+            ...list.detours,
+          ];
+          for (final item in items) {
+            if ((item.tag == tag || item.tagDisplay == tag) &&
+                item.type.toLowerCase().startsWith('openconnect') &&
+                item.hasAuthChallenge() &&
+                item.authChallenge.hasBrowser()) {
+              _stagedChallenge.add((attempt: attempt, proxy: item));
+              return;
+            }
+          }
+        },
+        onError: (Object _) {
+          if (!ended.isCompleted) ended.complete();
+        },
+        onDone: () {
+          if (!ended.isCompleted) ended.complete();
+        },
+      );
+      await Future.any([ended.future, done.future]);
+      await sub.cancel();
+      if (!done.isCompleted) await Future.any([done.future, Future<void>.delayed(const Duration(milliseconds: 300))]);
+    }
+  }
+
+  Future<Either<ConnectionFailure, Unit>> _startStaged(StartRequest request, String tag, int stops) async {
+    // Correlates callbacks/intent delivery across Activity recreation, not a gateway token.
+    final id = Random.secure().nextInt(0x7ffffffe) + 1;
+    _stagedStart = id;
+    bool cancelled() => _stopRequests.value != stops;
+    final done = Completer<void>();
+    StreamSubscription<CoreStatus>? platform;
+    StreamSubscription<CoreInfoResponse>? statuses;
+    Future<void>? challenges;
+    var committed = false;
+    try {
+      final setup = await core.setupStagedVpnStart(request.configPath, request.configName, id, cancelled);
+      if (cancelled()) return right(unit);
+      if (setup is! CoreStarted)
+        return left(setup.getCoreAlert() ?? const ConnectionFailure.unexpected('VPN setup failed'));
+      final client = core.stagedVpnClient;
+      final outcome = Completer<CoreStatus>();
+      var coreStarting = false;
+      void finish(CoreStatus status) {
+        if (!outcome.isCompleted) outcome.complete(status);
+      }
+
+      platform = core.managedStatus?.skip(1).listen((status) {
+        if (status is CoreStarted) {
+          // Only native confirmation after TUN establishment reports Started for this attempt.
+          committed = true;
+          _stagedSessionRunning = true;
+          finish(status);
+        } else if (status is CoreStopped) {
+          finish(status);
+        }
+      });
+      statuses = client
+          .coreInfoListener(Empty())
+          .cancelOnUnsubscribe
+          .listen(
+            (info) {
+              if (outcome.isCompleted || cancelled()) return;
+              final status = CoreStatus.fromCoreInfo(info);
+              if (status is CoreStarting) {
+                coreStarting = true;
+              } else if (coreStarting && status is CoreStopped && status.alert != null) {
+                finish(status);
+              }
+            },
+            onError: (Object _) => finish(const CoreStatus.stopped(alert: CoreAlert.startService)),
+            onDone: () => finish(const CoreStatus.stopped(alert: CoreAlert.startService)),
+          );
+      final reply = await _withConnectionOptions(() async {
+        if (cancelled()) return null;
+        return client.start(
+          request,
+          options: CallOptions(metadata: preTunSsoMetadata, timeout: const Duration(seconds: 10)),
+        );
+      });
+      if (reply == null || cancelled()) return right(unit);
+      if (reply.messageType != MessageType.EMPTY) {
+        return left(const ConnectionFailure.unexpected('core did not accept the staged VPN start'));
+      }
+      challenges = _watchStagedChallenge(client, tag, id, done);
+      final result = await outcome.future.timeout(
+        const Duration(minutes: 5),
+        onTimeout: () => const CoreStatus.stopped(alert: CoreAlert.startService, message: 'VPN sign-in timed out'),
+      );
+      if (result case CoreStopped(alert: _?) when !cancelled()) return left(_startFailure(result));
+      if (committed) ref.read(coreRestartSignalProvider.notifier).restart();
+      return right(unit);
+    } on GrpcError {
+      if (cancelled()) return right(unit);
+      return left(const ConnectionFailure.unexpected('the staged VPN core did not answer'));
+    } on PlatformException {
+      if (cancelled()) return right(unit);
+      return left(const ConnectionFailure.unexpected('Android did not complete the staged VPN start'));
+    } finally {
+      done.complete();
+      _stagedChallenge.add(null);
+      try {
+        await challenges;
+        await statuses?.cancel();
+        await platform?.cancel();
+        if (!committed) await _cancelStagedVpnStart(id, abandon: true);
+      } finally {
+        await core.releaseStagedVpnClient();
+        _stagedStart = null;
+      }
+    }
+  }
+
+  TaskEither<ConnectionFailure, Unit> start(
+    String path,
+    String name,
+    bool disableMemoryLimit, {
+    bool fromHomeConnect = false,
+  }) {
     return TaskEither(() async {
       final stops = _stopRequests.value;
       // the last connection's list, or a new one would first show its proxies and flags
@@ -578,6 +784,12 @@ class HiddifyCoreService with InfraLogger {
           return left(failure);
         }
       }
+      final stagedTag = fromHomeConnect ? await _preTunSsoOffer(path) : null;
+      if (stagedTag case final tag?) {
+        if (_stopRequests.value != stops) return right(unit);
+        return _startStaged(coreStartRequest(path, name, disableMemoryLimit), tag, stops);
+      }
+      if (_stopRequests.value != stops) return right(unit);
       final background = await core.setupBackground(path, name);
       if (background != const CoreStatus.started()) {
         statusController.add(currentState = const CoreStatus.stopped());
@@ -773,6 +985,7 @@ class HiddifyCoreService with InfraLogger {
   /// changed) or the hot reload fails, the core is restarted instead.
   TaskEither<String, Unit> reload(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
+      if (stagedVpnSession) return left(preTunSsoReloadRefused);
       loggy.debug("hot reloading");
       // a connection in the VPN service or a Network Extension reloads there: their control port
       // refuses the core's own hot reload
@@ -784,11 +997,12 @@ class HiddifyCoreService with InfraLogger {
         ref.read(coreRestartSignalProvider.notifier).restart();
         return right(unit);
       }
-      if (managed == null &&
-          await _withConnectionOptions(
-            () => hotReloadCore(core.bgClient, coreStartRequest(path, name, disableMemoryLimit)),
-          )) {
-        return right(unit);
+      if (managed == null) {
+        final decision = await _withConnectionOptions(
+          () => hotReloadCore(core.bgClient, coreStartRequest(path, name, disableMemoryLimit)),
+        );
+        if (decision == HotReloadDecision.applied) return right(unit);
+        if (decision == HotReloadDecision.forbidden) return left(preTunSsoReloadRefused);
       }
       return restart(path, name, disableMemoryLimit).run();
     });
@@ -796,6 +1010,7 @@ class HiddifyCoreService with InfraLogger {
 
   TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
+      if (stagedVpnSession) return left(preTunSsoReloadRefused);
       final stops = _stopRequests.value;
       loggy.debug("restarting");
       // as in [start]: the new run would first show the errors of the last one, and the user was asked again for the
@@ -1221,7 +1436,10 @@ class HiddifyCoreService with InfraLogger {
           if (_coreFailure case final failure? when status is CoreStopped && status.alert == null) {
             status = failure;
           }
-          if (status is CoreStopped) _coreFailure = null;
+          if (status is CoreStopped) {
+            _coreFailure = null;
+            _stagedSessionRunning = false;
+          }
         }
         statusController.add(currentState = status);
       });
