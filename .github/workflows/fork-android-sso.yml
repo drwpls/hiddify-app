@@ -106,7 +106,7 @@ jobs:
 
       - name: Test the Android pre-TUN policy guard
         working-directory: android
-        run: ./gradlew :app:testReleaseUnitTest --tests '*.PreTunSsoTest'
+        run: ./gradlew :app:testDebugUnitTest --tests '*.PreTunSsoTest'
 
       - name: Verify the test APK
         run: |
