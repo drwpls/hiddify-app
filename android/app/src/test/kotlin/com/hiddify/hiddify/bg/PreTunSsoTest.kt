@@ -31,9 +31,9 @@ class PreTunSsoTest {
     }
 
     @Test fun browserCancelDoesNotStopOrdinaryOrSupersededConnections() {
-        assertTrue(PreTunSso.canCancel(4, 4, openingTun = false))
-        assertFalse(PreTunSso.canCancel(null, 4, openingTun = false))
-        assertFalse(PreTunSso.canCancel(5, 4, openingTun = false))
-        assertFalse(PreTunSso.canCancel(4, 4, openingTun = true))
+        assertTrue(PreTunSso.canCancel(4, 4, alreadyCancelled = false))
+        assertFalse(PreTunSso.canCancel(null, 4, alreadyCancelled = false))
+        assertFalse(PreTunSso.canCancel(5, 4, alreadyCancelled = false))
+        assertFalse(PreTunSso.canCancel(4, 4, alreadyCancelled = true))
     }
 }

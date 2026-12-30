@@ -96,6 +96,9 @@ jobs:
           mkdir -p android/app/libs
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" make SMALL=0 build-android-libs
 
+      - name: Test the Android pre-TUN policy guard
+        run: bash build-support/pre-tun-sso/test-android-policy.sh
+
       - name: Build the debug-signed ARM64 test APK
         run: |
           test ! -f android/key.properties
@@ -103,10 +106,6 @@ jobs:
             --split-per-abi --build-number "$GITHUB_RUN_NUMBER" \
             --dart-define="commit=$(git rev-parse --short=7 HEAD)" \
             --dart-define="commit_date=$(git log -1 --format=%cd --date=format:%Y/%m/%d_%H:%M HEAD)"
-
-      - name: Test the Android pre-TUN policy guard
-        working-directory: android
-        run: ./gradlew :app:testDebugUnitTest --tests '*.PreTunSsoTest'
 
       - name: Verify the test APK
         run: |
