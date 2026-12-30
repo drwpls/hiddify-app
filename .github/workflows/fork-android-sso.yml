@@ -1,0 +1,109 @@
+name: Fork Android SSO APK
+
+on:
+  push:
+    branches: [android-external-sso]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-android-sso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-arm64:
+    if: github.repository == 'drwpls/hiddify-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
+
+      - name: Set up Android build tools
+        run: |
+          sdkmanager 'build-tools;36.0.0' 'platforms;android-36' 'ndk;28.2.13676358'
+          mkdir -p "$HOME/.gradle/init.d"
+          cp .github/gradle/maven-central-mirror.init.gradle "$HOME/.gradle/init.d/"
+
+      - uses: ./.github/actions/setup-flutter
+        with:
+          platform: common
+          install-deps: 'false'
+
+      - name: Analyze and test
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
+      - name: Fetch the pinned Hiddify beta core
+        # Stable 6.2.1 predates browser SSO. Pin the upstream beta asset and verify its bytes,
+        # rather than downloading a mutable draft asset by name.
+        run: |
+          core_tar="$RUNNER_TEMP/hiddify-lib-android.tar.gz"
+          curl -fLsS --retry 3 -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/hiddify/hiddify-core/releases/assets/968546335 \
+            -o "$core_tar"
+          echo "1abab1fdc2f4d77c7592be3bf0c1c684726a061943e92f668f77e205995513a1  $core_tar" | sha256sum -c -
+          mkdir -p android/app/libs
+          tar -xzf "$core_tar" -C android/app/libs
+          rm "$core_tar"
+
+      - name: Build the signed ARM64 APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_EXTERNAL_SSO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_EXTERNAL_SSO_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_BASE64" && test -n "$KEYSTORE_PASSWORD"
+          umask 077
+          keystore="$RUNNER_TEMP/hiddify-sso-release.p12"
+          trap 'rm -f "$keystore" android/key.properties' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf '%s\n' "storeFile=$keystore" "storePassword=$KEYSTORE_PASSWORD" \
+            "keyPassword=$KEYSTORE_PASSWORD" 'keyAlias=release' > android/key.properties
+          unset KEYSTORE_BASE64 KEYSTORE_PASSWORD
+          flutter build apk --release --target lib/main.dart --target-platform android-arm64 \
+            --split-per-abi --build-number "$GITHUB_RUN_NUMBER" \
+            --dart-define="commit=$(git rev-parse --short=7 HEAD)" \
+            --dart-define="commit_date=$(git log -1 --format=%cd --date=format:%Y/%m/%d_%H:%M HEAD)"
+
+      - name: Verify package, native ABI, and release signature
+        run: |
+          mkdir -p out
+          apk=out/Hiddify-SSO-Android-arm64.apk
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$apk"
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$build_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='com.drwpls.hiddify.sso'" "$RUNNER_TEMP/apk-badging.txt"
+          if grep -Fq application-debuggable "$RUNNER_TEMP/apk-badging.txt"; then exit 1; fi
+          unzip -Z1 "$apk" | grep -E '^lib/[^/]+/[^/]+\.so$' > "$RUNNER_TEMP/apk-libraries.txt"
+          test "$(cut -d/ -f2 "$RUNNER_TEMP/apk-libraries.txt" | sort -u)" = arm64-v8a
+          grep -Fx 'lib/arm64-v8a/libapp.so' "$RUNNER_TEMP/apk-libraries.txt"
+          grep -Ei 'hiddify|libbox' "$RUNNER_TEMP/apk-libraries.txt"
+          "$build_tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-signing.txt"
+          grep -Fi 'certificate SHA-256 digest: 6910ebc39ed567ab6a85cc488820c6c9fe259a14390467cce1c52e39a938abdf' "$RUNNER_TEMP/apk-signing.txt"
+          (cd out && sha256sum Hiddify-SSO-Android-arm64.apk > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
