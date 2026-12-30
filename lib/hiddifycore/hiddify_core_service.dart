@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
+import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/logger/core_logger.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
@@ -590,7 +591,7 @@ class HiddifyCoreService with InfraLogger {
       if (parsed.responseCode != ResponseCode.OK || parsed.protection != Protection.PROTECTION_NONE) return null;
       return fortinetSsoTag(parsed.content);
     } catch (_) {
-      return null; // No stage offer; the ordinary start reports any config error as before.
+      return null; // The foreground prototype must not fall back to an ordinary start.
     }
   }
 
@@ -610,7 +611,7 @@ class HiddifyCoreService with InfraLogger {
     final client = core.stagedVpnClient;
     try {
       if (!await core.authorizeStagedVpnActivation(attempt) || _stagedStart != attempt) {
-        await _cancelStagedVpnStart(attempt, abandon: true);
+        await _cancelStagedVpnStart(attempt);
         return;
       }
       final reply = await client.answerAuthChallenge(
@@ -621,12 +622,12 @@ class HiddifyCoreService with InfraLogger {
     } catch (_) {
       // The reply and exception may contain the callback URL. Never log either.
     }
-    await _cancelStagedVpnStart(attempt, abandon: true);
+    await _cancelStagedVpnStart(attempt);
   }
 
-  Future<void> _cancelStagedVpnStart(int attempt, {bool abandon = false}) async {
+  Future<void> _cancelStagedVpnStart(int attempt) async {
     try {
-      await core.cancelStagedVpnStart(attempt, abandon: abandon);
+      await core.cancelStagedVpnStart(attempt);
     } on PlatformException {
       // Native activity destruction also abandons its attempt.
     } on MissingPluginException {
@@ -670,10 +671,7 @@ class HiddifyCoreService with InfraLogger {
     }
   }
 
-  Future<Either<ConnectionFailure, Unit>> _startStaged(StartRequest request, String tag, int stops) async {
-    // Correlates callbacks/intent delivery across Activity recreation, not a gateway token.
-    final id = Random.secure().nextInt(0x7ffffffe) + 1;
-    _stagedStart = id;
+  Future<Either<ConnectionFailure, Unit>> _startStaged(StartRequest request, String tag, int stops, int id) async {
     bool cancelled() => _stopRequests.value != stops;
     final done = Completer<void>();
     StreamSubscription<CoreStatus>? platform;
@@ -688,8 +686,21 @@ class HiddifyCoreService with InfraLogger {
       final client = core.stagedVpnClient;
       final outcome = Completer<CoreStatus>();
       var coreStarting = false;
+      var activationAcknowledged = false;
       void finish(CoreStatus status) {
         if (!outcome.isCompleted) outcome.complete(status);
+      }
+
+      Future<void> commitNativeActivation() async {
+        try {
+          if (_stagedStart == id && !cancelled() && await core.commitStagedVpnActivation(id)) return;
+        } on PlatformException {
+          // Failed to commit: finally abandons the provisional native start.
+        }
+        finish(CoreStatus.stopped(
+          alert: CoreAlert.startService,
+          message: ref.read(translationsProvider).requireValue.pages.profiles.credentials.preTunActivationFailed,
+        ));
       }
 
       platform = core.managedStatus?.skip(1).listen((status) {
@@ -711,6 +722,9 @@ class HiddifyCoreService with InfraLogger {
               final status = CoreStatus.fromCoreInfo(info);
               if (status is CoreStarting) {
                 coreStarting = true;
+              } else if (coreStarting && !activationAcknowledged && info.message == preTunSsoActivated) {
+                activationAcknowledged = true;
+                unawaited(commitNativeActivation());
               } else if (coreStarting && status is CoreStopped && status.alert != null) {
                 finish(status);
               }
@@ -750,7 +764,7 @@ class HiddifyCoreService with InfraLogger {
         await challenges;
         await statuses?.cancel();
         await platform?.cancel();
-        if (!committed) await _cancelStagedVpnStart(id, abandon: true);
+        if (!committed) await _cancelStagedVpnStart(id);
       } finally {
         await core.releaseStagedVpnClient();
         _stagedStart = null;
@@ -784,10 +798,24 @@ class HiddifyCoreService with InfraLogger {
           return left(failure);
         }
       }
-      final stagedTag = fromHomeConnect ? await _preTunSsoOffer(path) : null;
-      if (stagedTag case final tag?) {
-        if (_stopRequests.value != stops) return right(unit);
-        return _startStaged(coreStartRequest(path, name, disableMemoryLimit), tag, stops);
+      if (fromHomeConnect && PlatformUtils.isAndroid) {
+        // The test build's Home connection is pre-TUN-only. Create the attempt before the async
+        // profile check so a profile change or stop can cancel that check without starting a VPN.
+        final id = Random.secure().nextInt(0x7ffffffe) + 1;
+        _stagedStart = id;
+        try {
+          final tag = await _preTunSsoOffer(path);
+          if (_stopRequests.value != stops) return right(unit);
+          if (tag == null) {
+            statusController.add(currentState = const CoreStatus.stopped());
+            return left(ConnectionFailure.unexpected(
+              ref.read(translationsProvider).requireValue.pages.profiles.credentials.preTunUnavailable,
+            ));
+          }
+          return await _startStaged(coreStartRequest(path, name, disableMemoryLimit), tag, stops, id);
+        } finally {
+          if (_stagedStart == id) _stagedStart = null;
+        }
       }
       if (_stopRequests.value != stops) return right(unit);
       final background = await core.setupBackground(path, name);

@@ -311,8 +311,12 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
       await methodChannel.invokeMethod<bool>('authorize_staged_vpn_activation', {'id': id}) ?? false;
 
   @override
-  Future<bool> cancelStagedVpnStart(int id, {bool abandon = false}) async =>
-      await methodChannel.invokeMethod<bool>('cancel_staged_vpn_start', {'id': id, 'abandon': abandon}) ?? false;
+  Future<bool> commitStagedVpnActivation(int id) async =>
+      await methodChannel.invokeMethod<bool>('commit_staged_vpn_activation', {'id': id}) ?? false;
+
+  @override
+  Future<bool> cancelStagedVpnStart(int id) async =>
+      await methodChannel.invokeMethod<bool>('cancel_staged_vpn_start', {'id': id}) ?? false;
 
   @override
   Future<void> releaseStagedVpnClient() async {

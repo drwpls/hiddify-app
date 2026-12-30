@@ -136,20 +136,23 @@ class BoxService(
         internal fun authorizePreTunActivation(id: Int): Boolean {
             val pending = current ?: return false
             synchronized(pending.preTunLock) {
-                if (pending.preTunSsoId != id || pending.preTunCancelled || !pending.preTunSsoAllowed()) return false
+                if (pending.preTunSsoId != id || pending.preTunCancelled || !pending.preTunSsoAllowed() ||
+                    !pending.preTunNetworkUnchanged()) return false
                 pending.preTunAnswerForwarded = true
                 return true
             }
         }
 
-        internal fun cancelPreTunSso(id: Int, abandon: Boolean): Boolean {
+        internal fun commitPreTunActivation(id: Int): Boolean = current?.commitOpenedTun(id) == true
+
+        internal fun cancelPreTunSso(id: Int): Boolean {
             if (requestedPreTunSso == id) {
                 requestedPreTunSso = null
                 return true
             }
             val pending = current ?: return false
             synchronized(pending.preTunLock) {
-                if (!PreTunSso.canCancel(pending.preTunSsoId, id, pending.preTunOpening && !abandon || pending.preTunCancelled) ||
+                if (!PreTunSso.canCancel(pending.preTunSsoId, id, pending.preTunCancelled) ||
                     pending.status.value != Status.Starting) return false
                 pending.preTunCancelled = true
             }
@@ -234,11 +237,12 @@ class BoxService(
 
     private val preTunLock = Any()
     @Volatile private var preTunSsoId: Int? = null
-    private var preTunOpening = false
+    private var preTunNetwork: android.net.Network? = null
+    private val preTunNetworkWatch = Any()
     private var preTunCancelled = false
     private var preTunAnswerForwarded = false
     private var preTunSsoReady = false // main thread
-    private var stagedSession = false // main thread; not sticky, even after authentication
+    @Volatile private var stagedSession = false // not sticky, even after authentication
     private var preTunWatch: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
 
     private fun preTunSsoAllowed(): Boolean {
@@ -249,29 +253,45 @@ class BoxService(
         )
     }
 
-    /** Called immediately before establish, so a stale browser Cancel cannot stop a completed TUN. */
-    internal fun beforeOpenTun() = synchronized(preTunLock) {
-        if (preTunSsoId != null) {
-            check(PreTunSso.canOpenTun(preTunAnswerForwarded, preTunCancelled, preTunSsoAllowed())) {
-                "Android security policy prevents staged VPN start"
-            }
-            preTunOpening = true
-        }
+    private fun preTunNetworkUnchanged(): Boolean {
+        val network = preTunNetwork ?: return false
+        return DefaultNetworkMonitor.defaultNetwork == network &&
+            Application.connectivity.getNetworkCapabilities(network)
+                ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
     }
 
-    /** Not the control port or core WAITING: only the successful Android establish ends the stage. */
-    internal fun onTunEstablished() {
-        val id = preTunSsoId ?: return
-        GlobalScope.launch(Dispatchers.Main) {
-            if (!PreTunSso.canCommit(preTunSsoId, id, fileDescriptor != null) || status.value != Status.Starting) {
-                return@launch
+    internal fun establishTun(establish: () -> ParcelFileDescriptor, releaseBlock: () -> Unit): Int =
+        synchronized(preTunLock) {
+            val staged = stagedSession
+            if (staged) {
+                check(preTunSsoId != null && fileDescriptor == null && status.value == Status.Starting &&
+                    PreTunSso.canOpenTun(preTunAnswerForwarded, preTunCancelled, preTunSsoAllowed()) &&
+                    preTunNetworkUnchanged() && Application.connectivity.activeNetwork == preTunNetwork) {
+                    "Android network or policy changed before VPN activation"
+                }
             }
-            clearPreTunSso()
-            // This session needs a fresh foreground sign-in if lost. There is no staged restore.
-            status.value = Status.Started
-            notification.show(activeProfileName, R.string.status_started)
-            notification.start(mutualTls = true)
+            val fd = establish()
+            if (staged && (preTunCancelled || !preTunSsoAllowed() || !preTunNetworkUnchanged() || status.value != Status.Starting)) {
+                fd.close()
+                error("Staged VPN start was cancelled while installing the TUN")
+            }
+            // Keep a staged FD provisional. Only an explicit core activation acknowledgement commits it.
+            fileDescriptor = fd
+            if (!staged) releaseBlock()
+            fd.fd
         }
+
+    private fun commitOpenedTun(id: Int): Boolean {
+        synchronized(preTunLock) {
+            if (!PreTunSso.canCommit(preTunSsoId, id, fileDescriptor != null) || preTunCancelled ||
+                !preTunSsoAllowed() || !preTunNetworkUnchanged() || status.value != Status.Starting) return false
+            clearPreTunSso()
+            status.value = Status.Started
+        }
+        GlobalScope.launch(Dispatchers.IO) { DefaultNetworkListener.stop(preTunNetworkWatch) }
+        notification.show(activeProfileName, R.string.status_started)
+        notification.start(mutualTls = true)
+        return true
     }
 
     private val status = MutableLiveData(Status.Stopped)
@@ -369,6 +389,21 @@ class BoxService(
             }
 
             DefaultNetworkMonitor.start()
+            if (preTunSsoId != null) {
+                val network = Application.connectivity.activeNetwork
+                if (network == null || Application.connectivity.getNetworkCapabilities(network)
+                        ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) {
+                    return StartFailure(Alert.StartService, "No underlying network for FortiGate sign-in")
+                }
+                synchronized(preTunLock) { preTunNetwork = network }
+                DefaultNetworkListener.start(preTunNetworkWatch) { current ->
+                    val changed = synchronized(preTunLock) {
+                        if (preTunSsoId == null || current == preTunNetwork) false
+                        else { preTunCancelled = true; true }
+                    }
+                    if (changed) GlobalScope.launch(Dispatchers.Main) { stopService(byUser = false) }
+                }
+            }
             CombinedNetworks.start()
             activePlatformInterface = platformInterface
             // 2 = GRPC_BACKGROUND (mTLS), 4 = GRPC_BACKGROUND_INSECURE. Must match the core close.
@@ -579,10 +614,14 @@ class BoxService(
      * the service up. Running it twice is harmless. [keepBlock]: the app stops to connect again.
      */
     private suspend fun teardown(failure: StartFailure?, keepBlock: Boolean = false) = withContext(NonCancellable) {
+        synchronized(preTunLock) {
+            if (preTunSsoId != null) preTunCancelled = true
+        }
         // The kill switch: the core went down without the user stopping it (a crash, a failed
         // start or reload, a reconnect), so a TUN that drops everything takes the core's place, before the
         // core's goes down, and stays until the core is back or the user stops.
-        val block = (failure != null || keepBlock) && KillSwitch.on && service is VPNService && service.blockAll()
+        val block = service is VPNService && ((stagedSession && service.blocking) ||
+            ((failure != null || keepBlock) && KillSwitch.on && service.blockAll()))
         // Kept apart from startedByUser, which the app also clears on a failure: Android's
         // restart of the service, after it ends the process, puts the block up again.
         Settings.killSwitchBlocked = block
@@ -595,8 +634,8 @@ class BoxService(
             }
             notification.stopping()
         }
-        fileDescriptor?.let {
-            it.close()
+        synchronized(preTunLock) {
+            fileDescriptor?.close()
             fileDescriptor = null
         }
         if (!block && service is VPNService) service.releaseBlock()
@@ -614,6 +653,7 @@ class BoxService(
         Log.i(TAG, "core closed in ${System.currentTimeMillis() - closeStart}ms")
         // after the core: until it is closed it may still ask for the default network
         CombinedNetworks.stop()
+        DefaultNetworkListener.stop(preTunNetworkWatch)
         DefaultNetworkMonitor.stop()
         withContext(Dispatchers.Main) {
             if (failure != null) {
@@ -804,7 +844,7 @@ class BoxService(
         preTunSsoReady = false
         synchronized(preTunLock) {
             preTunSsoId = null
-            preTunOpening = false
+            preTunNetwork = null
             preTunCancelled = false
             preTunAnswerForwarded = false
         }

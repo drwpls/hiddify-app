@@ -4,6 +4,7 @@ import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 
 const preTunSsoMetadata = {'x-hiddify-pre-tun-sso': '1'};
 const preTunSsoReloadRefused = 'FortiGate pre-VPN sign-in: disconnect before changing settings';
+const preTunSsoActivated = 'FortiGate pre-VPN routes activated';
 
 /// This is only an offer based on unprotected, core-normalized JSON. The core must reject an
 /// opted-in Start if the effective config (after settings, chains and routing) is not eligible.

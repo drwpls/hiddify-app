@@ -64,10 +64,10 @@ index d37e557..6bbc255 100644
  	}
 diff --git a/v2/hcore/pre_tun_sso.go b/v2/hcore/pre_tun_sso.go
 new file mode 100644
-index 0000000..7f3564b
+index 0000000..744d59a
 --- /dev/null
 +++ b/v2/hcore/pre_tun_sso.go
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,241 @@
 +package hcore
 +
 +import (
@@ -89,7 +89,10 @@ index 0000000..7f3564b
 +
 +type preTunSSOKey struct{}
 +
-+const preTunSSOMetadata = "x-hiddify-pre-tun-sso"
++const (
++	preTunSSOMetadata  = "x-hiddify-pre-tun-sso"
++	preTunSSOActivated = "FortiGate pre-VPN routes activated"
++)
 +
 +var (
 +	pendingPreTunSSO    atomic.Pointer[preTunSSO]
@@ -277,6 +280,11 @@ index 0000000..7f3564b
 +		saveLastStartRequest(p.request)
 +		saveCurrentConfig(ctx, filepath.Join(sWorkingPath, "data/current-config.json"), *p.full)
 +		watchEgressRouting(static.Box(), p.full)
++		// Android holds the new FD provisionally until the foreground sees this acknowledgement.
++		if _, ok := setCoreStatusIf([]CoreStates{CoreStates_WAITING}, CoreStates_WAITING, MessageType_EMPTY, preTunSSOActivated); !ok {
++			_, _ = stopLocked()
++			return nil, errPreTunSSOFailed
++		}
 +		startConnectivityWatcher()
 +		Log(LogLevel_INFO, LogType_CORE, "Android VPN routes activated after FortiGate sign-in")
 +		go p.stopForNewSignIn(ctx)

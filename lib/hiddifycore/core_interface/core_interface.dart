@@ -202,7 +202,8 @@ class CoreInterface {
       const CoreStatus.stopped();
   CoreClient get stagedVpnClient => bgClient;
   Future<bool> authorizeStagedVpnActivation(int id) async => false;
-  Future<bool> cancelStagedVpnStart(int id, {bool abandon = false}) async => false;
+  Future<bool> commitStagedVpnActivation(int id) async => false;
+  Future<bool> cancelStagedVpnStart(int id) async => false;
   Future<void> releaseStagedVpnClient() async {}
 
   Future<bool> restart(String path, String name) async {

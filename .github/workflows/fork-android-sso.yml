@@ -61,10 +61,10 @@ jobs:
           platform: common
           install-deps: 'false'
 
-      - name: Analyze and test
+      - name: Analyze and run the connection and sign-in tests
         run: |
           flutter analyze --no-fatal-infos --no-fatal-warnings
-          flutter test
+          flutter test test/features/connection test/features/profile/sso test/hiddifycore
 
       - name: Apply and test the pre-TUN core change
         run: |

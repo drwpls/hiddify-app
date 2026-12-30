@@ -8,8 +8,8 @@ internal object PreTunSso {
 
     fun startMode(staged: Boolean) = if (staged) StartCommand.NOT_RUNNING else StartCommand.RUNNING
 
-    fun canCancel(pendingId: Int?, requestedId: Int, openingTun: Boolean) =
-        pendingId == requestedId && !openingTun
+    fun canCancel(pendingId: Int?, requestedId: Int, alreadyCancelled: Boolean) =
+        pendingId == requestedId && !alreadyCancelled
 
     fun canOpenTun(answerForwarded: Boolean, cancelled: Boolean, policyClear: Boolean) =
         answerForwarded && !cancelled && policyClear

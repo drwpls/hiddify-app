@@ -221,13 +221,10 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
             systemProxyEnabled = false
         }
 
-        service.beforeOpenTun()
-        val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
-        // the core's TUN has replaced the kill switch's: nothing was let out in between
-        releaseBlock()
-        service.fileDescriptor = pfd
-        service.onTunEstablished()
-        return pfd.fd
+        return service.establishTun(
+            { builder.establish() ?: error("android: the application is not prepared or is revoked") },
+            ::releaseBlock,
+        )
     }
 
 //    override fun writeLog(message: String) = service.writeLog(message)

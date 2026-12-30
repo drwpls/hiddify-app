@@ -170,10 +170,13 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                 call.argument<Int>("id")?.let { BoxService.preTunSsoReady(it) } == true,
             )
             "cancel_staged_vpn_start" -> result.success(
-                call.argument<Int>("id")?.let { BoxService.cancelPreTunSso(it, call.argument<Boolean>("abandon") == true) } == true,
+                call.argument<Int>("id")?.let { BoxService.cancelPreTunSso(it) } == true,
             )
             "authorize_staged_vpn_activation" -> result.success(
                 call.argument<Int>("id")?.let { BoxService.authorizePreTunActivation(it) } == true,
+            )
+            "commit_staged_vpn_activation" -> result.success(
+                call.argument<Int>("id")?.let { BoxService.commitPreTunActivation(it) } == true,
             )
 
             else -> result.notImplemented()

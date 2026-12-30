@@ -199,7 +199,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
 
     override fun onDestroy() {
         cancelPendingStart()
-        stagedSsoOwned?.let { BoxService.cancelPreTunSso(it, abandon = true) }
+        stagedSsoOwned?.let { BoxService.cancelPreTunSso(it) }
         connection.disconnect()
         super.onDestroy()
     }

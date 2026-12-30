@@ -479,6 +479,8 @@
         "browserMsg": "Sign in to “${name}” in the browser window that opened.",
         "browserMissing": "To sign in, install Chrome, Edge, or Chromium, then reconnect.",
         "browserFailed": "The sign-in page did not open. Reconnect to try again.",
+        "preTunUnavailable": "This test requires a FortiGate SSO profile and an available Android VPN slot without a kill switch or always-on policy.",
+        "preTunActivationFailed": "Android did not activate the VPN after FortiGate sign-in.",
         "browserOldSystem": "If this page does not load, update your system: in VPN mode, signing in needs ${system} or later."
       },
       "protection": {
