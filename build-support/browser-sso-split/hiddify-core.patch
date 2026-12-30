@@ -1,0 +1,699 @@
+diff --git a/v2/config/builder.go b/v2/config/builder.go
+index 8c27182..b331173 100644
+--- a/v2/config/builder.go
++++ b/v2/config/builder.go
+@@ -8,6 +8,7 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"net/url"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	sync "sync"
+@@ -99,6 +100,10 @@ var (
+ 
+ // TODO include selectors
+ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptions) (*option.Options, error) {
++	return buildConfigOn(ctx, hopts, inputOpt, C.IsAndroid)
++}
++
++func buildConfigOn(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptions, android bool) (*option.Options, error) {
+ 	ipv6Only := !hostHasIPv4()
+ 	hopts = forIPv6OnlyHost(hopts, ipv6Only)
+ 	hopts, err := forRouterMode(hopts)
+@@ -130,7 +135,7 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
+ 	staticIPs := make(map[string][]string)
+ 	// staticIPs["api.cloudflareclient.com"] = []string{"104.16.192.82", "2606:4700::6810:1854", getRandomWarpIP()}
+ 	setNTP(&options, hopts)
+-	if err := setOutbounds(ctx, &options, input, inputOpt.Helpers, hopts, &staticIPs); err != nil {
++	if err := setOutbounds(ctx, &options, input, inputOpt.Helpers, hopts, &staticIPs, android); err != nil {
+ 		return nil, err
+ 	}
+ 	KeepInItsPlace(ctx, &options)
+@@ -214,7 +219,7 @@ func isDNSOutbound(out option.Outbound) bool {
+ 	return ok && invalid.OriginalType == C.TypeDNS // a placeholder, which must not end up as a selectable proxy
+ }
+ 
+-func setOutbounds(ctx context.Context, options *option.Options, input *option.Options, helpers map[string]bool, opt *HiddifyOptions, staticIPs *map[string][]string) error {
++func setOutbounds(ctx context.Context, options *option.Options, input *option.Options, helpers map[string]bool, opt *HiddifyOptions, staticIPs *map[string][]string, android bool) error {
+ 	var outbounds []option.Outbound
+ 	var endpoints []option.Endpoint
+ 	var tags []string
+@@ -290,6 +295,11 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
+ 		endpoints = append(endpoints, *out)
+ 	}
+ 	redirectRemovedPsiphon(outbounds, endpoints, removedPsiphon, keptPsiphon)
++	work := fortinetWorkTags(android, opt, outbounds, endpoints, balancerTags)
++	if len(work) > 0 {
++		tags = slices.DeleteFunc(tags, func(tag string) bool { return work[tag] })
++		balancerTags = slices.DeleteFunc(balancerTags, func(tag string) bool { return work[tag] })
++	}
+ 	if err := setChainHop(ctx, opt, &outbounds, &endpoints, staticIPs); err != nil {
+ 		return err
+ 	}
+@@ -418,6 +428,7 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
+ 			},
+ 		}...,
+ 	)
++	addFortinetStatusGroups(options, work)
+ 
+ 	return nil
+ }
+@@ -842,6 +853,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
+ 	if useAppRules {
+ 		options.Outbounds = append(options.Outbounds, appRules.outbounds...)
++		options.DNS.Servers = append(options.DNS.Servers, appRules.dnsServers...)
+ 	}
+ 
+ 	// An IPv6 connection is refused at once, before its handshake, so the app falls back to IPv4
+diff --git a/v2/config/fortinet_split.go b/v2/config/fortinet_split.go
+new file mode 100644
+index 0000000..950713d
+--- /dev/null
++++ b/v2/config/fortinet_split.go
+@@ -0,0 +1,204 @@
++package config
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++// Reuse the routing-group marker so the work endpoint appears separately in the app's proxy list.
++const fortinetStatusGroupMarker = "§rule-work-"
++
++// fortinetWorkTags identifies visible Fortinet endpoints in an ordinary Android profile with a
++// visible VLESS proxy. Fortinet may be waiting for SSO, so neither the default path nor the
++// automatic groups should use it. Explicit chains and full configs retain their old behavior.
++func fortinetWorkTags(android bool, opt *HiddifyOptions, outbounds []option.Outbound, endpoints []option.Endpoint, candidates []string) map[string]bool {
++	if !android || opt.EnableFullConfig || (opt.ChainStatus != "" && opt.ChainStatus != ChainStatusOff) {
++		return nil
++	}
++	visible := make(map[string]bool, len(candidates))
++	for _, tag := range candidates {
++		visible[tag] = true
++	}
++	if !slices.ContainsFunc(outbounds, func(out option.Outbound) bool {
++		return out.Type == C.TypeVLESS && visible[out.Tag]
++	}) {
++		return nil
++	}
++	work := map[string]bool{}
++	for _, end := range endpoints {
++		if visible[end.Tag] && isFortinetEndpoint(end) {
++			work[end.Tag] = true
++		}
++	}
++	if len(work) == 0 {
++		return nil
++	}
++
++	// A profile can deliberately connect one of its selectable proxies through a VPN, including
++	// through a hidden intermediate. Leave such profiles alone rather than claiming to split them.
++	deps := make(map[string][]string, len(outbounds)+len(endpoints))
++	addDetours := func(tag string, options any) {
++		eachDetour(options, func(detour string) (string, bool) {
++			deps[tag] = append(deps[tag], detour)
++			return "", false
++		})
++	}
++	for _, out := range outbounds {
++		deps[out.Tag] = slices.Clone(groupMembers(out))
++		addDetours(out.Tag, out.Options)
++	}
++	for _, end := range endpoints {
++		addDetours(end.Tag, end.Options)
++	}
++	seen := map[string]bool{}
++	var reachesWork func(string) bool
++	reachesWork = func(tag string) bool {
++		if work[tag] {
++			return true
++		}
++		if seen[tag] {
++			return false
++		}
++		seen[tag] = true
++		return slices.ContainsFunc(deps[tag], reachesWork)
++	}
++	for _, tag := range candidates {
++		if !work[tag] && reachesWork(tag) {
++			return nil
++		}
++	}
++	return work
++}
++
++func isFortinetEndpoint(end option.Endpoint) bool {
++	oc, ok := end.Options.(*option.OpenConnectEndpointOptions)
++	return end.Type == C.TypeOpenConnect && ok && strings.EqualFold(oc.Flavor, "fortinet")
++}
++
++// The proxy list normally omits standalone endpoints, and the main status stream reports each
++// group's selected member. One standalone selector per Fortinet endpoint keeps its prompt visible.
++// These selectors are never added to the main selector or used as a route/DNS fallback.
++func addFortinetStatusGroups(options *option.Options, work map[string]bool) {
++	if len(work) == 0 {
++		return
++	}
++	taken := make(map[string]bool, len(options.Outbounds)+len(options.Endpoints))
++	for _, out := range options.Outbounds {
++		taken[out.Tag] = true
++	}
++	for _, end := range options.Endpoints {
++		taken[end.Tag] = true
++	}
++	for _, end := range options.Endpoints {
++		if !work[end.Tag] {
++			continue
++		}
++		var tag string
++		for i := 1; ; i++ {
++			tag = fmt.Sprintf("Work: %s %s%d§", ChainTagDisplay(end.Tag), fortinetStatusGroupMarker, i)
++			if !taken[tag] {
++				break
++			}
++		}
++		taken[tag] = true
++		options.Outbounds = append(options.Outbounds, option.Outbound{
++			Tag: tag, Type: C.TypeSelector,
++			Options: &option.SelectorOutboundOptions{
++				Outbounds: option.OutboundReferences(end.Tag),
++				Default:   option.OutboundReference{Tag: end.Tag},
++			},
++		})
++	}
++}
++
++func isFortinetStatusGroup(out option.Outbound) bool {
++	if out.Type != C.TypeSelector || !strings.HasPrefix(out.Tag, "Work: ") || !strings.Contains(out.Tag, " "+fortinetStatusGroupMarker) {
++		return false
++	}
++	opts, ok := out.Options.(*option.SelectorOutboundOptions)
++	return ok && len(opts.Outbounds) == 1 && opts.Default.Tag != "" && opts.Default.Tag == opts.Outbounds[0].Tag
++}
++
++// AndroidSplitFortinetTags reports the exact tags of the work-only endpoints in an already built
++// config (including after serialization). It returns nil if the builder didn't split the profile.
++func AndroidSplitFortinetTags(options *option.Options) []string {
++	if options == nil {
++		return nil
++	}
++	var marked map[string]bool
++	for _, out := range options.Outbounds {
++		if isFortinetStatusGroup(out) {
++			if marked == nil {
++				marked = map[string]bool{}
++			}
++			marked[out.Options.(*option.SelectorOutboundOptions).Default.Tag] = true
++		}
++	}
++	if len(marked) == 0 {
++		return nil
++	}
++	var work []string
++	for _, end := range options.Endpoints {
++		if marked[end.Tag] && isFortinetEndpoint(end) {
++			work = append(work, end.Tag)
++		}
++	}
++	return work
++}
++
++// splitFortinetProxies recovers the work-only members while building routes or applying keep-top.
++func splitFortinetProxies(options *option.Options) map[string]bool {
++	tags := AndroidSplitFortinetTags(options)
++	if len(tags) == 0 {
++		return nil
++	}
++	work := make(map[string]bool, len(tags))
++	for _, tag := range tags {
++		work[tag] = true
++	}
++	return work
++}
++
++// fortinetRuleDNS returns a resolver for rules that exclusively target work endpoints. It uses
++// only the DNS learned by the selected work tunnel(s); an unavailable endpoint or missing
++// resolver fails the lookup without falling through to the personal proxy or system DNS.
++func (b *appRouteRules) fortinetRuleDNS(target string) string {
++	if target == OutboundMainDetour || len(b.work) == 0 {
++		return ""
++	}
++	if tag := b.workDNS[target]; tag != "" {
++		return tag
++	}
++	if b.workDNS == nil {
++		b.workDNS = map[string]string{}
++	}
++	newTag := func() string { return fmt.Sprintf("dns-fortinet-work-%d", len(b.dnsServers)+1) }
++	if b.work[target] {
++		tag := newTag()
++		b.dnsServers = append(b.dnsServers, option.DNSServerOptions{
++			Type: C.DNSTypeOpenConnect, Tag: tag,
++			Options: &option.OpenConnectDNSServerOptions{Endpoint: target, AcceptDefaultResolvers: true},
++		})
++		b.workDNS[target] = tag
++		return tag
++	}
++	members := b.ruleMembers[target]
++	if len(members) == 0 || slices.ContainsFunc(members, func(tag string) bool { return !b.work[tag] }) {
++		return "" // not a work-only rule group
++	}
++	servers := make([]string, 0, len(members))
++	for _, member := range members {
++		servers = append(servers, b.fortinetRuleDNS(member))
++	}
++	tag := newTag()
++	b.dnsServers = append(b.dnsServers, option.DNSServerOptions{
++		Type: C.DNSTypeGroup, Tag: tag,
++		Options: &option.GroupDNSServerOptions{Servers: servers, Mode: C.DNSGroupModeSequential},
++	})
++	b.workDNS[target] = tag
++	return tag
++}
+diff --git a/v2/config/fortinet_split_test.go b/v2/config/fortinet_split_test.go
+new file mode 100644
+index 0000000..2475525
+--- /dev/null
++++ b/v2/config/fortinet_split_test.go
+@@ -0,0 +1,225 @@
++//go:build with_openconnect
++
++package config
++
++import (
++	"slices"
++	"strings"
++	"testing"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/option"
++)
++
++const (
++	fortinetTestEndpoint = `{"type":"openconnect","tag":"be-fortinet §default§","server":"https://192.0.2.1:443","flavor":"fortinet"}`
++	fortinetTestTag      = "be-fortinet §default§"
++	fortinetTestVLESS    = `{"type":"vless","tag":"personal","server":"192.0.2.2","server_port":443,"uuid":"8b9509a6-1aaa-4dbf-9f1d-ef7ac833e6e5"}`
++	fortinetTestSOCKS    = `{"type":"socks","tag":"personal-backup","server":"192.0.2.3","server_port":1080}`
++	fortinetTestMixed    = `{"outbounds":[` + fortinetTestVLESS + `,` + fortinetTestSOCKS + `],"endpoints":[` + fortinetTestEndpoint + `]}`
++	fortinetTestRules    = `"route-rule":{"rules":[
++		{"enabled":true,"name":"work exact","domain_suffix":["office.example"],"proxy_filter":"^(?:be-fortinet)$"},
++		{"enabled":true,"name":"work regex","domain":["intranet.example"],"proxy_filter":"be-forti(net)"},
++		{"enabled":true,"name":"work with personal match","domain":["mixed-filter.example"],"proxy_filter":"be-fortinet|personal"},
++		{"enabled":true,"name":"unfiltered proxy","domain":["public.example"]},
++		{"enabled":true,"name":"explicit direct","domain":["direct.example"],"outbound":"direct"}
++	]}`
++)
++
++func TestAndroidFortinetSplitConfig(t *testing.T) {
++	for _, fake := range []bool{false, true} {
++		name := "real DNS"
++		if fake {
++			name = "fake DNS"
++		}
++		t.Run(name, func(t *testing.T) {
++			ctx := testContext(t)
++			hopt := chainTestOptions(t, `{"region":"other","chain-status":"off","remote-dns-address":"1.1.1.1",`+fortinetTestRules+`}`)
++			hopt.EnableFakeDNS = fake
++			hopt.KeepTop = KeepTopAnswering
++			options, err := buildConfigOn(ctx, hopt, &ReadOptions{Content: fortinetTestMixed}, true)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := selectorItems(options); !slices.Equal(got, []string{OutboundURLTestTag, OutboundRoundRobinTag, "personal", "personal-backup"}) {
++				t.Fatalf("main selector: %v", got)
++			}
++			main := options.Outbounds[0].Options.(*option.SelectorOutboundOptions)
++			if main.Default.Tag != OutboundURLTestTag || options.Route.Final.Tag != OutboundSelectTag {
++				t.Fatalf("public fallback: route final=%q selector default=%q", options.Route.Final.Tag, main.Default.Tag)
++			}
++			groups := make(map[string]bool)
++			statusGroups := 0
++			for _, out := range options.Outbounds {
++				switch out.Tag {
++				case OutboundURLTestTag, OutboundRoundRobinTag:
++					members := out.Options.(*option.BalancerOutboundOptions).Outbounds
++					if !slices.Equal(members, []string{"personal", "personal-backup"}) {
++						t.Fatalf("%q balancer: %v", out.Tag, members)
++					}
++					groups[out.Tag] = true
++				}
++				if isFortinetStatusGroup(out) {
++					statusGroups++
++					selector := out.Options.(*option.SelectorOutboundOptions)
++					if selector.Default.Tag != fortinetTestTag || !slices.Equal(option.OutboundTags(selector.Outbounds), []string{fortinetTestTag}) {
++						t.Fatalf("SSO status selector: %+v", selector)
++					}
++				}
++			}
++			if len(groups) != 2 || statusGroups != 1 {
++				t.Fatalf("automatic groups=%v, status group count=%d", groups, statusGroups)
++			}
++			if got := ApplyKeepTop(options, hopt, []string{"personal", "personal-backup", fortinetTestTag}, nil); got != 2 {
++				t.Fatalf("keep-top manages %d proxies, expected the two personal proxies", got)
++			}
++			for _, out := range options.Outbounds {
++				if (out.Tag == "personal" || out.Tag == "personal-backup") && !out.Lazy {
++					t.Errorf("keep-top did not manage %q", out.Tag)
++				}
++			}
++			if len(options.Endpoints) != 1 || options.Endpoints[0].Tag != fortinetTestTag || options.Endpoints[0].Lazy {
++				t.Fatalf("work endpoint missing or lazy: %+v", options.Endpoints)
++			}
++			if err := libbox.CheckConfigOptions(options); err != nil {
++				t.Fatalf("sing-box rejected the built config: %v", err)
++			}
++
++			wantRoutes := map[string]string{"office.example": fortinetTestTag, "intranet.example": fortinetTestTag,
++				"public.example": OutboundSelectTag, "direct.example": OutboundDirectTag}
++			mixedFilterChecked := false
++			for _, rule := range options.Route.Rules {
++				r := rule.DefaultOptions
++				for _, name := range append(slices.Clone(r.Domain), r.DomainSuffix...) {
++					if name == "mixed-filter.example" && r.Action == C.RuleActionTypeRoute {
++						requirePublicRuleGroup(t, options, r.RouteOptions.Outbound.Tag)
++						mixedFilterChecked = true
++					}
++					want, ok := wantRoutes[name]
++					if ok && r.Action == C.RuleActionTypeRoute {
++						if r.RouteOptions.Outbound.Tag != want {
++							t.Errorf("route for %s = %q, want %q", name, r.RouteOptions.Outbound.Tag, want)
++						}
++						delete(wantRoutes, name)
++					}
++				}
++			}
++			if len(wantRoutes) != 0 {
++				t.Errorf("missing routes: %v", wantRoutes)
++			}
++			if !mixedFilterChecked {
++				t.Error("missing route for the mixed proxy filter")
++			}
++
++			servers := map[string]option.DNSServerOptions{}
++			for _, server := range options.DNS.Servers {
++				servers[server.Tag] = server
++			}
++			if options.DNS.Final != DNSMultiRemoteTag {
++				t.Fatalf("DNS final: %s", options.DNS.Final)
++			}
++			for _, tag := range servers[DNSMultiRemoteTag].Options.(*option.GroupDNSServerOptions).Servers {
++				opts, ok := servers[tag].Options.(option.DialerOptionsWrapper)
++				if !ok || opts.TakeDialerOptions().Detour.Tag != OutboundSelectTag {
++					t.Errorf("public DNS %s must detour to %q: %+v", tag, OutboundSelectTag, servers[tag])
++				}
++			}
++			workDNS := map[string][]string{}
++			workNames := []string{"office.example", "intranet.example"}
++			for _, rule := range options.DNS.Rules {
++				r := rule.DefaultOptions
++				for _, name := range append(slices.Clone(r.Domain), r.DomainSuffix...) {
++					if !slices.Contains(workNames, name) {
++						continue
++					}
++					tag := r.RouteOptions.Server
++					workDNS[name] = append(workDNS[name], tag)
++					if tag == DNSFakeTag && r.RouteOptions.BypassIfFailed {
++						continue
++					}
++					oc, _ := servers[tag].Options.(*option.OpenConnectDNSServerOptions)
++					if r.Action != C.RuleActionTypeRoute || r.RouteOptions.BypassIfFailed || oc == nil || oc.Endpoint != fortinetTestTag {
++						t.Errorf("work DNS for %s can escape Fortinet: %+v", name, r.RouteOptions)
++					}
++				}
++			}
++			for _, name := range workNames {
++				count := 1
++				if fake {
++					count = 2
++				}
++				if got := workDNS[name]; len(got) != count || (fake && got[0] != DNSFakeTag) {
++					t.Errorf("DNS rules for %s: %v", name, got)
++				}
++			}
++		})
++	}
++}
++
++func requirePublicRuleGroup(t *testing.T, opts *option.Options, tag string) {
++	t.Helper()
++	for _, out := range opts.Outbounds {
++		if out.Tag != tag {
++			continue
++		}
++		group, ok := out.Options.(*option.SelectorOutboundOptions)
++		if !ok || slices.Contains(option.OutboundTags(group.Outbounds), fortinetTestTag) {
++			t.Fatalf("a broad proxy filter must not select Fortinet: %q", tag)
++		}
++		return
++	}
++	t.Fatalf("missing public rule group %q", tag)
++}
++
++func TestAndroidFortinetSplitScope(t *testing.T) {
++	oneMixed := `{"outbounds":[` + fortinetTestVLESS + `],"endpoints":[` + fortinetTestEndpoint + `]}`
++	auto := []string{OutboundURLTestTag, OutboundRoundRobinTag}
++	for _, tc := range []struct {
++		name, profile string
++		android       bool
++		helpers       map[string]bool
++		want          []string
++	}{
++		{"single VLESS plus work", oneMixed, true, nil, []string{"personal"}},
++		{"Fortinet only", `{"endpoints":[` + fortinetTestEndpoint + `]}`, true, nil, []string{fortinetTestTag}},
++		{"Fortinet plus SOCKS", `{"outbounds":[` + fortinetTestSOCKS + `],"endpoints":[` + fortinetTestEndpoint + `]}`, true, nil,
++			append(slices.Clone(auto), "personal-backup", fortinetTestTag)},
++		{"non-Android", oneMixed, false, nil, append(slices.Clone(auto), "personal", fortinetTestTag)},
++		{"other OpenConnect flavor", strings.Replace(oneMixed, `"flavor":"fortinet"`, `"flavor":"anyconnect"`, 1), true, nil,
++			append(slices.Clone(auto), "personal", fortinetTestTag)},
++		{"intentional Fortinet detour", strings.Replace(oneMixed, `"server":"192.0.2.2"`, `"detour":"`+fortinetTestTag+`","server":"192.0.2.2"`, 1), true, nil,
++			append(slices.Clone(auto), "personal", fortinetTestTag)},
++		{"VLESS only a helper", oneMixed, true, map[string]bool{"personal": true}, []string{fortinetTestTag}},
++		{"hidden VLESS", strings.Replace(oneMixed, `"personal"`, `"personal §hide§"`, 1), true, nil, []string{fortinetTestTag}},
++		{"hidden Fortinet", strings.Replace(oneMixed, ` §default§`, ` §hide§`, 1), true, nil, []string{"personal"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			opts := chainTestOptions(t, `{"chain-status":"off","region":"other"}`)
++			ctx := testContext(t)
++			options, err := buildConfigOn(ctx, opts, &ReadOptions{Content: tc.profile, Helpers: tc.helpers}, tc.android)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := selectorItems(options); !slices.Equal(got, tc.want) {
++				t.Fatalf("main selector = %v, want %v", got, tc.want)
++			}
++			var wantWork []string
++			if tc.name == "single VLESS plus work" {
++				wantWork = []string{fortinetTestTag}
++				encoded, err := options.MarshalJSONContext(ctx)
++				if err != nil {
++					t.Fatal(err)
++				}
++				var decoded option.Options
++				if err := decoded.UnmarshalJSONContext(ctx, encoded); err != nil {
++					t.Fatal(err)
++				}
++				options = &decoded
++			}
++			if got := AndroidSplitFortinetTags(options); !slices.Equal(got, wantWork) {
++				t.Fatalf("standalone status group members = %v", got)
++			}
++		})
++	}
++}
+diff --git a/v2/config/keep_top.go b/v2/config/keep_top.go
+index 8e0b770..21954f3 100644
+--- a/v2/config/keep_top.go
++++ b/v2/config/keep_top.go
+@@ -157,8 +157,9 @@ func ApplyKeepTop(options *option.Options, hopt *HiddifyOptions, candidates []st
+ 		}
+ 	}
+ 	var managedEndpoints []*option.Endpoint
++	work := splitFortinetProxies(options) // keep their sign-in alive independently of public ranking
+ 	for i := range options.Endpoints {
+-		if end := &options.Endpoints[i]; wanted[end.Tag] && canBeLazyEndpoint(end) && !isChainHop(end.Tag) {
++		if end := &options.Endpoints[i]; wanted[end.Tag] && !work[end.Tag] && canBeLazyEndpoint(end) && !isChainHop(end.Tag) {
+ 			managedEndpoints = append(managedEndpoints, end)
+ 		}
+ 	}
+diff --git a/v2/config/route_rules.go b/v2/config/route_rules.go
+index 7ba853c..1c8a679 100644
+--- a/v2/config/route_rules.go
++++ b/v2/config/route_rules.go
+@@ -47,18 +47,22 @@ type appRouteRules struct {
+ 	fakeDNS   bool
+ 	blockQuic bool
+ 	hopt      *HiddifyOptions
+-	proxies   []string // the select group's proxies, which a proxy filter picks from
++	proxies   []string // the main selector's proxies and any work-only Fortinet endpoints
+ 	// with the extra security chain all proxied traffic must enter its hop, so no filter applies
+ 	chained bool
+ 
+ 	routeRules  []option.Rule
+ 	dnsRules    []option.DefaultDNSRule
++	dnsServers  []option.DNSServerOptions
+ 	ruleSets    []option.RuleSet
+ 	outbounds   []option.Outbound
+ 	tagByURL    map[string]string
+ 	usedTags    map[string]bool
+ 	tagByFilter map[string]string
+ 	takenTags   map[string]bool // the config's outbound and endpoint tags
++	work        map[string]bool
++	workDNS     map[string]string // DNS transport by work endpoint or work-only rule group
++	ruleMembers map[string][]string
+ 
+ 	// where the proxy filters send their rules' traffic, each once: their groups, and the proxies
+ 	// a filter picked alone
+@@ -68,17 +72,19 @@ type appRouteRules struct {
+ // buildAppRouteRules builds the app's rules for the config built so far (options), whose
+ // selectable proxies a proxy filter picks from.
+ func buildAppRouteRules(hopt *HiddifyOptions, options *option.Options) *appRouteRules {
++	work := splitFortinetProxies(options)
+ 	b := &appRouteRules{
+ 		region:      hopt.Region,
+ 		fakeDNS:     hopt.EnableFakeDNS,
+ 		blockQuic:   hopt.BlockQuic,
+ 		hopt:        hopt,
+-		proxies:     selectableProxies(options),
++		proxies:     selectableProxies(options, work),
+ 		chained:     hopt.ChainStatus == ChainStatusExtraSecurity,
+ 		tagByURL:    map[string]string{},
+ 		usedTags:    map[string]bool{},
+ 		tagByFilter: map[string]string{},
+ 		takenTags:   map[string]bool{},
++		work:        work,
+ 	}
+ 	for _, out := range options.Outbounds {
+ 		b.takenTags[out.Tag] = true
+@@ -282,18 +288,41 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
+ 			PredefinedOptions: option.DNSRouteActionPredefined{Rcode: &rcode},
+ 		}
+ 	default:
++		target := b.proxyOutbound(rule.GetProxyFilter())
++		server := b.fortinetRuleDNS(target)
+ 		// the remote DNS is already the default; a proxy rule only needs its own DNS rule to win
+-		// over a later direct one. With fake DNS the fake server must still answer, so leave it.
+-		if b.fakeDNS {
+-			return
++		// over a later direct one. A work-only rule must not fall through to the public resolver.
++		strategy := clientDNSStrategy(b.hopt.RemoteDnsDomainStrategy, b.hopt.IPv6Mode)
++		ipv6 := ipv6ByOutbound(b.hopt, target)
++		if server == "" {
++			if b.fakeDNS {
++				return
++			}
++			server = DNSMultiRemoteTag
++		} else if b.fakeDNS {
++			// Keep fake addresses for work traffic too; non-address queries and the real lookup
++			// inside the endpoint use the work resolver rather than falling back to public DNS.
++			b.dnsRules = append(b.dnsRules, option.DefaultDNSRule{
++				RawDefaultDNSRule: dnsRaw,
++				DNSRuleAction: option.DNSRuleAction{
++					Action: C.RuleActionTypeRoute,
++					RouteOptions: option.DNSRouteActionOptions{
++						Server: DNSFakeTag,
++						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
++							Strategy: strategy, IPv6ByOutbound: ipv6, RewriteTTL: &DEFAULT_DNS_TTL,
++							DisableCache: true, BypassIfFailed: true,
++						},
++					},
++				},
++			})
+ 		}
+ 		action = option.DNSRuleAction{
+ 			Action: C.RuleActionTypeRoute,
+ 			RouteOptions: option.DNSRouteActionOptions{
+-				Server: DNSMultiRemoteTag,
++				Server: server,
+ 				AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
+-					Strategy:       clientDNSStrategy(b.hopt.RemoteDnsDomainStrategy, b.hopt.IPv6Mode),
+-					IPv6ByOutbound: ipv6ByOutbound(b.hopt, b.proxyOutbound(rule.GetProxyFilter())),
++					Strategy:       strategy,
++					IPv6ByOutbound: ipv6,
+ 				},
+ 			},
+ 		}
+@@ -301,9 +330,9 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
+ 	b.dnsRules = append(b.dnsRules, option.DefaultDNSRule{RawDefaultDNSRule: dnsRaw, DNSRuleAction: action})
+ }
+ 
+-// selectableProxies are the profile's proxies the user can pick in the select group, without its
+-// lowest and balance groups, and without the messages of the panel (isMessageOutbound).
+-func selectableProxies(options *option.Options) []string {
++// selectableProxies is the rule-filter candidate list, not the public-traffic list. Keep the
++// split Fortinet endpoints in their original profile order for existing filters.
++func selectableProxies(options *option.Options, work map[string]bool) []string {
+ 	messages := map[string]bool{}
+ 	for _, out := range options.Outbounds {
+ 		messages[out.Tag] = isMessageOutbound(out)
+@@ -321,6 +350,22 @@ func selectableProxies(options *option.Options) []string {
+ 				proxies = append(proxies, tag.Tag)
+ 			}
+ 		}
++		if len(work) > 0 {
++			selected := make(map[string]bool, len(proxies))
++			for _, tag := range proxies {
++				selected[tag] = true
++			}
++			endpoints := make(map[string]bool, len(options.Endpoints))
++			for _, end := range options.Endpoints {
++				endpoints[end.Tag] = true
++			}
++			proxies = slices.DeleteFunc(proxies, func(tag string) bool { return endpoints[tag] })
++			for _, end := range options.Endpoints {
++				if selected[end.Tag] || work[end.Tag] {
++					proxies = append(proxies, end.Tag)
++				}
++			}
++		}
+ 		return proxies
+ 	}
+ 	return nil
+@@ -356,7 +401,7 @@ type ruleProxyGroup struct {
+ func ruleProxyGroups(options *option.Options) []ruleProxyGroup {
+ 	var groups []ruleProxyGroup
+ 	for _, out := range options.Outbounds {
+-		if out.Type != C.TypeSelector || !IsRuleGroupTag(out.Tag) {
++		if out.Type != C.TypeSelector || !IsRuleGroupTag(out.Tag) || isFortinetStatusGroup(out) {
+ 			continue
+ 		}
+ 		group := ruleProxyGroup{tag: out.Tag}
+@@ -375,6 +420,8 @@ func ruleProxyGroups(options *option.Options) []ruleProxyGroup {
+ // that proxy itself when only one matches, as a group of one has nothing to pick or test between;
+ // otherwise the main proxy. A filter that is not a valid expression or matches no proxy leaves the
+ // main proxy too, as the rule list is built with no way to fail.
++// A filter must match only Fortinet endpoints to use the work VPN. A broad filter such as "."
++// must not reintroduce the waiting work VPN into a group that carries ordinary traffic.
+ //
+ // The group is a selector like the main one, shown next to it in the app: the user picks one of
+ // its proxies, its auto group (the fastest of them) or its balance group (the goal chosen for the
+@@ -396,6 +443,9 @@ func (b *appRouteRules) proxyOutbound(filter string) string {
+ 				members = append(members, proxy)
+ 			}
+ 		}
++		if len(b.work) > 0 && slices.ContainsFunc(members, func(tag string) bool { return !b.work[tag] }) {
++			members = slices.DeleteFunc(members, func(tag string) bool { return b.work[tag] })
++		}
+ 		switch len(members) {
+ 		case 0:
+ 		case 1:
+@@ -455,6 +505,12 @@ func (b *appRouteRules) addRuleGroup(name string, members []string) string {
+ 		b.takenTags[out.Tag] = true
+ 	}
+ 	b.takenTags[tag] = true
++	if len(b.work) > 0 {
++		if b.ruleMembers == nil {
++			b.ruleMembers = map[string][]string{}
++		}
++		b.ruleMembers[tag] = members
++	}
+ 	b.outbounds = append(b.outbounds, option.Outbound{
+ 		Type: C.TypeSelector,
+ 		Tag:  tag,

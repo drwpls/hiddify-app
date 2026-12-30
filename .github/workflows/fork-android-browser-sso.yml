@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out the unmodified browser SSO core
+      - name: Check out the pinned browser SSO core
         uses: actions/checkout@v7
         with:
           repository: hiddify/hiddify-core
@@ -66,8 +66,16 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
 
-      - name: Build the unmodified ARM64 core
-        # The old upstream beta asset is no longer available. Build the same pinned source.
+      - name: Apply and test the FortiGate split-routing fix
+        run: |
+          patch="$GITHUB_WORKSPACE/build-support/browser-sso-split/hiddify-core.patch"
+          git -C hiddify-core apply --check "$patch"
+          git -C hiddify-core apply "$patch"
+          cd hiddify-core
+          tags=$(make -s NAIVE=0 print-TAGS)
+          go test -tags "$tags" -ldflags=-checklinkname=0 ./v2/config
+
+      - name: Build the ARM64 core
         run: |
           python3 - <<'PY'
           import json
