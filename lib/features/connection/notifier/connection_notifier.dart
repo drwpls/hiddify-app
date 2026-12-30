@@ -353,7 +353,9 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
   bool get _isUpOrConnecting =>
       _singleStart.isRunning || (state.hasValue && !state.hasError && (state.value!.isRunning || state.value is Connecting));
 
-  bool get _stagedVpnSession => PlatformUtils.isAndroid && ref.read(hiddifyCoreServiceProvider).stagedVpnSession;
+  Object? _preTunHomeIntent;
+  bool get _stagedVpnSession =>
+      PlatformUtils.isAndroid && (_preTunHomeIntent != null || ref.read(hiddifyCoreServiceProvider).stagedVpnSession);
 
   Completer<void>? _changed;
 
@@ -435,12 +437,18 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     final epoch = _connectEpoch;
     ConnectionFailure? failure;
     final ignored = await _singleStart.run(() async {
-      failure = await _connectThrottled(
-        epoch,
-        reportFailure: reportFailure,
-        showWindowOnFailure: showWindowOnFailure,
-        fromHomeConnect: fromHomeConnect,
-      );
+      final marker = fromHomeConnect && PlatformUtils.isAndroid ? Object() : null;
+      if (marker != null) _preTunHomeIntent = marker;
+      try {
+        failure = await _connectThrottled(
+          epoch,
+          reportFailure: reportFailure,
+          showWindowOnFailure: showWindowOnFailure,
+          fromHomeConnect: fromHomeConnect,
+        );
+      } finally {
+        if (marker != null && identical(_preTunHomeIntent, marker)) _preTunHomeIntent = null;
+      }
       return false;
     }, onIgnored: true);
     if (ignored) {
@@ -497,7 +505,10 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       paths,
       profiles,
       t,
-    ).flatMap((_) => _connectionRepo.connect(activeProfile, disableMemoryLimit, fromHomeConnect: fromHomeConnect));
+    ).flatMap((_) {
+      if (fromHomeConnect && PlatformUtils.isAndroid && epoch != _connectEpoch) return TaskEither.of(unit);
+      return _connectionRepo.connect(activeProfile, disableMemoryLimit, fromHomeConnect: fromHomeConnect);
+    });
     await connect.mapLeft((ConnectionFailure err) async {
       if (epoch != _connectEpoch) return;
       if (wish != _wishes) {
@@ -520,7 +531,7 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
       if (window != null) {
         await window.show().catchError((Object e) => loggy.warning("could not show the window", e));
       }
-      if (err is LocalPortUnavailable) {
+      if (err is LocalPortUnavailable && !(fromHomeConnect && PlatformUtils.isAndroid)) {
         // connects again with the other port, so the user's intent to connect stays
         if (await _offerPort(err, epoch, portOffer)) return;
       } else {

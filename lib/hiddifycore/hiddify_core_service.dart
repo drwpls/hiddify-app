@@ -693,7 +693,13 @@ class HiddifyCoreService with InfraLogger {
 
       Future<void> commitNativeActivation() async {
         try {
-          if (_stagedStart == id && !cancelled() && await core.commitStagedVpnActivation(id)) return;
+          if (_stagedStart != id || cancelled() || done.isCompleted || outcome.isCompleted) return;
+          if (await core.commitStagedVpnActivation(id)) {
+            committed = true;
+            _stagedSessionRunning = true;
+            finish(const CoreStatus.started());
+            return;
+          }
         } on PlatformException {
           // Failed to commit: finally abandons the provisional native start.
         }
@@ -704,14 +710,7 @@ class HiddifyCoreService with InfraLogger {
       }
 
       platform = core.managedStatus?.skip(1).listen((status) {
-        if (status is CoreStarted) {
-          // Only native confirmation after TUN establishment reports Started for this attempt.
-          committed = true;
-          _stagedSessionRunning = true;
-          finish(status);
-        } else if (status is CoreStopped) {
-          finish(status);
-        }
+        if (status is CoreStopped) finish(status);
       });
       statuses = client
           .coreInfoListener(Empty())
@@ -746,7 +745,11 @@ class HiddifyCoreService with InfraLogger {
       challenges = _watchStagedChallenge(client, tag, id, done);
       final result = await outcome.future.timeout(
         const Duration(minutes: 5),
-        onTimeout: () => const CoreStatus.stopped(alert: CoreAlert.startService, message: 'VPN sign-in timed out'),
+        onTimeout: () {
+          const failure = CoreStatus.stopped(alert: CoreAlert.startService, message: 'VPN sign-in timed out');
+          finish(failure);
+          return failure;
+        },
       );
       if (result case CoreStopped(alert: _?) when !cancelled()) return left(_startFailure(result));
       if (committed) ref.read(coreRestartSignalProvider.notifier).restart();
@@ -761,10 +764,10 @@ class HiddifyCoreService with InfraLogger {
       done.complete();
       _stagedChallenge.add(null);
       try {
+        if (!committed) await _cancelStagedVpnStart(id);
         await challenges;
         await statuses?.cancel();
         await platform?.cancel();
-        if (!committed) await _cancelStagedVpnStart(id);
       } finally {
         await core.releaseStagedVpnClient();
         _stagedStart = null;

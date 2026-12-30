@@ -137,6 +137,7 @@ class BoxService(
             val pending = current ?: return false
             synchronized(pending.preTunLock) {
                 if (pending.preTunSsoId != id || pending.preTunCancelled || !pending.preTunSsoAllowed() ||
+                    !pending.preTunBeforeDeadline() ||
                     !pending.preTunNetworkUnchanged()) return false
                 pending.preTunAnswerForwarded = true
                 return true
@@ -238,6 +239,7 @@ class BoxService(
     private val preTunLock = Any()
     @Volatile private var preTunSsoId: Int? = null
     private var preTunNetwork: android.net.Network? = null
+    private var preTunDeadline: Long = 0L
     private val preTunNetworkWatch = Any()
     private var preTunCancelled = false
     private var preTunAnswerForwarded = false
@@ -260,18 +262,23 @@ class BoxService(
                 ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
     }
 
+    private fun preTunBeforeDeadline() = android.os.SystemClock.elapsedRealtime() < preTunDeadline
+
+    private fun preTunIsCurrentDefault() = preTunNetworkUnchanged() && Application.connectivity.activeNetwork == preTunNetwork
+
     internal fun establishTun(establish: () -> ParcelFileDescriptor, releaseBlock: () -> Unit): Int =
         synchronized(preTunLock) {
             val staged = stagedSession
             if (staged) {
                 check(preTunSsoId != null && fileDescriptor == null && status.value == Status.Starting &&
                     PreTunSso.canOpenTun(preTunAnswerForwarded, preTunCancelled, preTunSsoAllowed()) &&
-                    preTunNetworkUnchanged() && Application.connectivity.activeNetwork == preTunNetwork) {
+                    preTunBeforeDeadline() && preTunIsCurrentDefault()) {
                     "Android network or policy changed before VPN activation"
                 }
             }
             val fd = establish()
-            if (staged && (preTunCancelled || !preTunSsoAllowed() || !preTunNetworkUnchanged() || status.value != Status.Starting)) {
+            if (staged && (preTunCancelled || !preTunSsoAllowed() || !preTunBeforeDeadline() ||
+                    !preTunIsCurrentDefault() || status.value != Status.Starting)) {
                 fd.close()
                 error("Staged VPN start was cancelled while installing the TUN")
             }
@@ -284,7 +291,8 @@ class BoxService(
     private fun commitOpenedTun(id: Int): Boolean {
         synchronized(preTunLock) {
             if (!PreTunSso.canCommit(preTunSsoId, id, fileDescriptor != null) || preTunCancelled ||
-                !preTunSsoAllowed() || !preTunNetworkUnchanged() || status.value != Status.Starting) return false
+                !preTunSsoAllowed() || !preTunBeforeDeadline() || !preTunIsCurrentDefault() ||
+                status.value != Status.Starting) return false
             clearPreTunSso()
             status.value = Status.Started
         }
@@ -733,7 +741,11 @@ class BoxService(
                 }
                 return PreTunSso.startMode(staged = current == null)
             }
-            synchronized(preTunLock) { preTunSsoId = stagedId }
+            synchronized(preTunLock) {
+                preTunSsoId = stagedId
+                // Shorter than the app-side wait: a delayed Dart acknowledgement cannot commit an expired attempt.
+                preTunDeadline = android.os.SystemClock.elapsedRealtime() + 4 * 60_000L
+            }
             stagedSession = true
             Settings.startedByUser = false
             preTunWatch = Settings.watchWidgetTap {
@@ -845,6 +857,7 @@ class BoxService(
         synchronized(preTunLock) {
             preTunSsoId = null
             preTunNetwork = null
+            preTunDeadline = 0L
             preTunCancelled = false
             preTunAnswerForwarded = false
         }

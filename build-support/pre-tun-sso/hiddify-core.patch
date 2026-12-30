@@ -64,10 +64,10 @@ index d37e557..6bbc255 100644
  	}
 diff --git a/v2/hcore/pre_tun_sso.go b/v2/hcore/pre_tun_sso.go
 new file mode 100644
-index 0000000..744d59a
+index 0000000..c416aa5
 --- /dev/null
 +++ b/v2/hcore/pre_tun_sso.go
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,239 @@
 +package hcore
 +
 +import (
@@ -103,7 +103,6 @@ index 0000000..744d59a
 +type preTunSSO struct {
 +	tag      string
 +	full     *option.Options
-+	request  *StartRequest
 +	instance *daemon.StartedService
 +	endpoint adapter.VPNAuthEndpoint
 +	network  adapter.NetworkManager
@@ -277,7 +276,6 @@ index 0000000..744d59a
 +		}
 +		p.active.Store(true)
 +		appliedConfig, appliedRequest = key, requestKey
-+		saveLastStartRequest(p.request)
 +		saveCurrentConfig(ctx, filepath.Join(sWorkingPath, "data/current-config.json"), *p.full)
 +		watchEgressRouting(static.Box(), p.full)
 +		// Android holds the new FD provisionally until the foreground sees this acknowledgement.
@@ -410,7 +408,7 @@ index e922b29..4686df5 100644
  	ctx = withStopSignalLocked(ctx)
  	hopt := static.settings()
 diff --git a/v2/hcore/start.go b/v2/hcore/start.go
-index 182d676..87be579 100644
+index 182d676..50c3668 100644
 --- a/v2/hcore/start.go
 +++ b/v2/hcore/start.go
 @@ -25,14 +25,14 @@ import (
@@ -495,7 +493,7 @@ index 182d676..87be579 100644
  		if routerMode {
  			// no router without auto_redirect: the plain TUN breaks the network behind it
  			err = config.RouterModeError(err)
-@@ -325,6 +335,26 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
+@@ -325,6 +335,25 @@ func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.Hidd
  		return errorWrapper(MessageType_START_SERVICE, err)
  	}
  	static.startedService.Store(instance)
@@ -505,7 +503,6 @@ index 182d676..87be579 100644
 +			return errorWrapper(MessageType_START_SERVICE, err)
 +		}
 +		stage.ctx = ctx
-+		stage.request = in
 +		pendingPreTunSSO.Store(stage)
 +		appliedConfig, appliedRequest = nil, nil
 +		beat()
