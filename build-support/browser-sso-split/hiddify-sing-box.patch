@@ -1,0 +1,401 @@
+diff --git a/adapter/h_vpn_startup.go b/adapter/h_vpn_startup.go
+new file mode 100644
+index 0000000..a086907
+--- /dev/null
++++ b/adapter/h_vpn_startup.go
+@@ -0,0 +1,17 @@
++package adapter
++
++import "strings"
++
++// VPNStartupBypass exposes the same one-way startup state to routing and DNS.
++type VPNStartupBypass interface {
++	VPNStarting() bool
++}
++
++// IsPublicStartupName deliberately excludes single-label names and common private namespaces.
++// A normal domain can still be private: configure a work rule for any such domain.
++func IsPublicStartupName(name string) bool {
++	name = strings.ToLower(strings.TrimSuffix(name, "."))
++	return strings.Contains(name, ".") && !strings.HasSuffix(name, ".localhost") && !strings.HasSuffix(name, ".arpa") &&
++		!strings.HasSuffix(name, ".local") && !strings.HasSuffix(name, ".internal") &&
++		!strings.HasSuffix(name, ".lan")
++}
+diff --git a/dns/transport/group.go b/dns/transport/group.go
+index 17bdf44..2dbb069 100644
+--- a/dns/transport/group.go
++++ b/dns/transport/group.go
+@@ -36,6 +36,7 @@ type GroupTransport struct {
+ 	sequential   *groupSequential //H: sequential (h_group_sequential.go); nil otherwise
+ 	ignoreRanges []netip.Prefix   //H
+ 	modes        *groupModes      //H: stable and fastest (h_group_modes.go)
++	vpnStartup   string           //H
+ }
+ 
+ func NewGroup(ctx context.Context, logger log.ContextLogger, tag string, options option.GroupDNSServerOptions) (adapter.DNSTransport, error) {
+@@ -59,6 +60,9 @@ func newGroup(ctx context.Context, logger log.ContextLogger, transportType strin
+ 	if len(options.Servers) == 0 {
+ 		return nil, E.New("missing servers")
+ 	}
++	if options.VPNStartupOutbound != "" && len(options.Servers) != 2 { //H
++		return nil, E.New("VPN startup DNS needs a tunnel and a direct resolver") //H
++	} //H
+ 	var sequential *groupSequential //H
+ 	var modes *groupModes           //H
+ 	switch options.Mode {
+@@ -85,7 +89,8 @@ func newGroup(ctx context.Context, logger log.ContextLogger, transportType strin
+ 		serverTags:       options.Servers,
+ 		sequential:       sequential,
+ 		ignoreRanges:     ignoreRanges,
+-		modes:            modes, //H
++		modes:            modes,                      //H
++		vpnStartup:       options.VPNStartupOutbound, //H
+ 	}, nil
+ }
+ 
+@@ -105,7 +110,7 @@ func (t *GroupTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
+ 		if !loaded {
+ 			return E.New("DNS server not found: ", tag)
+ 		}
+-		if transport.Type() == C.DNSTypeGroup || transport.Type() == C.DNSTypeMulti {
++		if t.vpnStartup == "" && (transport.Type() == C.DNSTypeGroup || transport.Type() == C.DNSTypeMulti) { //H
+ 			return E.New("group cannot contain another group: ", tag)
+ 		}
+ 		if transport.Type() == C.DNSTypeFakeIP {
+@@ -261,6 +266,10 @@ func (t *GroupTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, c
+ 		callback(nil, E.New("missing DNS transport manager"))
+ 		return
+ 	}
++	if t.vpnStartup != "" { //H
++		t.exchangeVPNStartup(ctx, transportManager, message, callback) //H
++		return                                                         //H
++	} //H
+ 	if t.modes != nil { //H
+ 		go t.exchangeModes(ctx, transportManager, message, callback) //H
+ 		return                                                       //H
+diff --git a/dns/transport/h_group_vpn_startup.go b/dns/transport/h_group_vpn_startup.go
+new file mode 100644
+index 0000000..65306d5
+--- /dev/null
++++ b/dns/transport/h_group_vpn_startup.go
+@@ -0,0 +1,38 @@
++package transport
++
++import (
++	"context"
++	"time"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/dns"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++)
++
++func (t *GroupTransport) exchangeVPNStartup(ctx context.Context, transports adapter.DNSTransportManager, message *mDNS.Msg, answer func(*mDNS.Msg, error)) {
++	manager := service.FromContext[adapter.OutboundManager](t.ctx)
++	if manager == nil {
++		answer(nil, E.New("missing outbound manager"))
++		return
++	}
++	out, ok := manager.Outbound(t.vpnStartup)
++	startup, hasStartup := out.(adapter.VPNStartupBypass)
++	if !ok || !hasStartup {
++		answer(nil, E.New("missing VPN startup outbound"))
++		return
++	}
++	tag := t.serverTags[0]
++	if len(message.Question) == 1 && adapter.IsPublicStartupName(message.Question[0].Name) && startup.VPNStarting() {
++		tag = t.serverTags[1]
++		// Recheck temporary public answers soon after the tunnel wins, even with disable_expire.
++		dns.KeepAnswerFor(ctx, 5*time.Second)
++	}
++	target, found := transports.Transport(tag)
++	if !found {
++		answer(nil, E.New("missing VPN startup DNS server: ", tag))
++		return
++	}
++	target.ExchangeAsync(ctx, message, answer)
++}
+diff --git a/dns/transport/h_group_vpn_startup_test.go b/dns/transport/h_group_vpn_startup_test.go
+new file mode 100644
+index 0000000..de05768
+--- /dev/null
++++ b/dns/transport/h_group_vpn_startup_test.go
+@@ -0,0 +1,43 @@
++package transport
++
++import (
++	"errors"
++	"testing"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/service"
++	"github.com/stretchr/testify/require"
++)
++
++type hVPNStartupState struct {
++	adapter.Outbound
++	starting bool
++}
++
++func (s *hVPNStartupState) VPNStarting() bool { return s.starting }
++
++func TestH_VPNStartupDNSUsesDirectOnlyWhileStarting(t *testing.T) {
++	state := &hVPNStartupState{starting: true}
++	workFailure := errors.New("VPN unavailable")
++	work := hMember("work", hFail(workFailure))
++	direct := hMember("direct", hReply("203.0.113.1"))
++	ctx := service.ContextWith[adapter.OutboundManager](hGroupContext(work, direct), hOutboundManager{
++		outbounds: map[string]adapter.Outbound{"startup": state},
++	})
++	group, err := NewGroup(ctx, log.NewNOPFactory().NewLogger("startup"), "startup-dns", option.GroupDNSServerOptions{
++		Servers: []string{"work", "direct"}, VPNStartupOutbound: "startup",
++	})
++	require.NoError(t, err)
++	query := func(name string) error {
++		_, err := group.Exchange(ctx, new(mDNS.Msg).SetQuestion(mDNS.Fqdn(name), mDNS.TypeA))
++		return err
++	}
++	require.NoError(t, query("example.com"))
++	require.ErrorIs(t, query("intranet.local"), workFailure)
++	state.starting = false
++	require.ErrorIs(t, query("example.com"), workFailure)
++	require.EqualValues(t, 1, direct.calls.Load(), "never fall back to normal DNS after activation")
++}
+diff --git a/option/dns.go b/option/dns.go
+index 454f5ea..f09cc5e 100644
+--- a/option/dns.go
++++ b/option/dns.go
+@@ -209,11 +209,13 @@ type RemoteHTTPSDNSServerOptions struct {
+ }
+ 
+ type GroupDNSServerOptions struct {
+-	Servers      []string           `json:"servers" reference:"dns_server"`
+-	Mode         string             `json:"mode,omitempty" enum:"parallel,sequential,stable,fastest"` //H
+-	IgnoreRanges []badoption.Prefix `json:"ignore_ranges,omitempty"`                                  //H
+-	ErrorTTL     badoption.Duration `json:"error_ttl,omitempty"`                                      //H
+-	WinTTL       badoption.Duration `json:"win_ttl,omitempty"`                                        //H
++	Servers []string `json:"servers" reference:"dns_server"`
++	// VPNStartupOutbound selects the second server for public names while its VPN starts. //H
++	VPNStartupOutbound string             `json:"vpn_startup_outbound,omitempty" reference:"outbound"`      //H
++	Mode               string             `json:"mode,omitempty" enum:"parallel,sequential,stable,fastest"` //H
++	IgnoreRanges       []badoption.Prefix `json:"ignore_ranges,omitempty"`                                  //H
++	ErrorTTL           badoption.Duration `json:"error_ttl,omitempty"`                                      //H
++	WinTTL             badoption.Duration `json:"win_ttl,omitempty"`                                        //H
+ 	// MemberTimeout is, in sequential mode, the longest one server is waited for; 0 shares the
+ 	// query's remaining time among the servers still to ask, at least 2 s each. //H
+ 	MemberTimeout badoption.Duration `json:"member_timeout,omitempty"` //H
+diff --git a/option/h_fallback.go b/option/h_fallback.go
+index 28b1a6a..c4ada0f 100644
+--- a/option/h_fallback.go
++++ b/option/h_fallback.go
+@@ -7,4 +7,6 @@ import "github.com/sagernet/sing/common/json/badoption"
+ type FallbackOutboundOptions struct {
+ 	Outbounds        []string           `json:"outbounds"`
+ 	BlacklistTimeout badoption.Duration `json:"blacklist_timeout,omitempty"`
++	// VPNStartupOnly selects the second member (direct) only until the first VPN is ready once.
++	VPNStartupOnly bool `json:"vpn_startup_only,omitempty"`
+ }
+diff --git a/protocol/group/h_fallback.go b/protocol/group/h_fallback.go
+index b4ac756..952cf09 100644
+--- a/protocol/group/h_fallback.go
++++ b/protocol/group/h_fallback.go
+@@ -48,6 +48,7 @@ type Fallback struct {
+ 	tags             []string
+ 	outbounds        map[string]adapter.Outbound
+ 	blacklistTimeout time.Duration
++	startup          *vpnStartupFallback
+ 
+ 	access    sync.Mutex
+ 	lastUsed  map[string]string // by network
+@@ -58,11 +59,14 @@ func NewFallback(ctx context.Context, router adapter.Router, logger log.ContextL
+ 	if len(options.Outbounds) == 0 {
+ 		return nil, E.New("missing tags")
+ 	}
++	if options.VPNStartupOnly && len(options.Outbounds) != 2 {
++		return nil, E.New("VPN startup fallback requires a VPN and a direct outbound")
++	}
+ 	blacklistTimeout := time.Duration(options.BlacklistTimeout)
+ 	if blacklistTimeout <= 0 {
+ 		blacklistTimeout = defaultBlacklistTimeout
+ 	}
+-	return &Fallback{
++	s := &Fallback{
+ 		Adapter:          outbound.NewAdapter(C.TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+ 		outbound:         service.FromContext[adapter.OutboundManager](ctx),
+ 		logger:           logger,
+@@ -71,7 +75,11 @@ func NewFallback(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		blacklistTimeout: blacklistTimeout,
+ 		lastUsed:         map[string]string{N.NetworkTCP: options.Outbounds[0], N.NetworkUDP: options.Outbounds[0]},
+ 		blacklist:        make(map[fallbackPath]time.Time),
+-	}, nil
++	}
++	if options.VPNStartupOnly {
++		s.startup = &vpnStartupFallback{}
++	}
++	return s, nil
+ }
+ 
+ func (s *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -85,6 +93,13 @@ func (s *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		}
+ 		s.outbounds[tag] = detour
+ 	}
++	if s.startup != nil {
++		vpn, ok := s.outbounds[s.tags[0]].(adapter.VPNEndpoint)
++		if !ok || s.outbounds[s.tags[1]].Type() != C.TypeDirect {
++			return E.New("VPN startup fallback requires a VPN and a direct outbound")
++		}
++		s.startup.start(vpn, scope)
++	}
+ 	return nil
+ }
+ 
+@@ -95,6 +110,12 @@ func (s *Fallback) Now() string {
+ }
+ 
+ func (s *Fallback) now(network string) string {
++	if s.startup != nil {
++		if s.VPNStarting() {
++			return s.tags[1]
++		}
++		return s.tags[0]
++	}
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	return s.lastUsed[network]
+@@ -162,6 +183,9 @@ func (s *Fallback) failed(ctx context.Context, tag string, network string, err e
+ }
+ 
+ func (s *Fallback) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	if s.startup != nil {
++		return s.startupOutbound(destination).DialContext(ctx, network, destination)
++	}
+ 	networkName := N.NetworkName(network)
+ 	order := s.order(networkName)
+ 	if len(order) == 0 {
+@@ -184,6 +208,9 @@ func (s *Fallback) DialContext(ctx context.Context, network string, destination
+ }
+ 
+ func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	if s.startup != nil {
++		return s.startupOutbound(destination).ListenPacket(ctx, destination)
++	}
+ 	order := s.order(N.NetworkUDP)
+ 	if len(order) == 0 {
+ 		return nil, E.New("no outbound supports UDP")
+diff --git a/protocol/group/h_fallback_vpn_startup.go b/protocol/group/h_fallback_vpn_startup.go
+new file mode 100644
+index 0000000..a813324
+--- /dev/null
++++ b/protocol/group/h_fallback_vpn_startup.go
+@@ -0,0 +1,60 @@
++package group
++
++import (
++	"net/netip"
++	"sync/atomic"
++
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++var sharedIPv4 = netip.MustParsePrefix("100.64.0.0/10")
++var fakeIPv4 = netip.MustParsePrefix("198.18.0.0/15")
++
++type vpnStartupFallback struct {
++	vpn   adapter.VPNEndpoint
++	ready atomic.Bool
++}
++
++func (s *vpnStartupFallback) start(vpn adapter.VPNEndpoint, scope *adapter.Scope) {
++	s.vpn = vpn
++	stop := make(chan struct{})
++	scope.Add(func() error { close(stop); return nil })
++	go func() {
++		for {
++			changed := vpn.StatusUpdated()
++			if !s.starting() {
++				return
++			}
++			select {
++			case <-stop:
++				return
++			case <-changed:
++			}
++		}
++	}()
++}
++
++func (s *vpnStartupFallback) starting() bool {
++	if s.ready.Load() {
++		return false
++	}
++	if s.vpn != nil && s.vpn.VPNStatus().State() == adapter.VPNStateConnected {
++		s.ready.Store(true)
++	}
++	return !s.ready.Load()
++}
++
++func (s *Fallback) VPNStarting() bool {
++	return s.startup != nil && s.startup.starting()
++}
++
++func (s *Fallback) startupOutbound(destination M.Socksaddr) adapter.Outbound {
++	addr := destination.Addr.Unmap()
++	publicIP := addr.IsGlobalUnicast() && !addr.IsPrivate() && !sharedIPv4.Contains(addr) && !fakeIPv4.Contains(addr)
++	public := publicIP || (!addr.IsValid() && adapter.IsPublicStartupName(destination.Fqdn))
++	if public && s.VPNStarting() {
++		return s.outbounds[s.tags[1]]
++	}
++	return s.outbounds[s.tags[0]]
++}
+diff --git a/protocol/group/h_fallback_vpn_startup_test.go b/protocol/group/h_fallback_vpn_startup_test.go
+new file mode 100644
+index 0000000..25f2f1a
+--- /dev/null
++++ b/protocol/group/h_fallback_vpn_startup_test.go
+@@ -0,0 +1,39 @@
++package group
++
++import (
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/stretchr/testify/require"
++)
++
++type hStartupVPN struct {
++	adapter.VPNEndpoint
++	status adapter.VPNStatus
++}
++
++func (v *hStartupVPN) VPNStatus() adapter.VPNStatus { return v.status }
++
++func TestH_VPNStartupFallbackStopsAtFirstReadyTunnel(t *testing.T) {
++	vpn := &hStartupVPN{}
++	direct := &hScriptedOutbound{tag: "direct"}
++	group := &Fallback{
++		startup: &vpnStartupFallback{vpn: vpn}, tags: []string{"work", "direct"},
++		outbounds: map[string]adapter.Outbound{"work": vpn, "direct": direct},
++	}
++	public := M.ParseSocksaddr("example.com:443")
++	for _, state := range []adapter.VPNStatus{{}, {AuthChallenge: &adapter.VPNAuthChallenge{}}} {
++		vpn.status = state
++		require.True(t, group.VPNStarting())
++		require.Same(t, direct, group.startupOutbound(public))
++		require.Same(t, vpn, group.startupOutbound(M.ParseSocksaddr("10.0.0.1:443")))
++		require.Same(t, vpn, group.startupOutbound(M.ParseSocksaddr("100.64.0.1:443")))
++		require.Same(t, vpn, group.startupOutbound(M.ParseSocksaddr("intranet.local:443")))
++	}
++	vpn.status = adapter.VPNStatus{TunnelInfo: &adapter.VPNTunnelInfo{}}
++	require.Same(t, vpn, group.startupOutbound(public))
++	vpn.status = adapter.VPNStatus{}
++	require.False(t, group.VPNStarting(), "a later tunnel loss must not send traffic direct")
++	require.Same(t, vpn, group.startupOutbound(public))
++}

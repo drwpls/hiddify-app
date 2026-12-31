@@ -1,5 +1,5 @@
 diff --git a/v2/config/builder.go b/v2/config/builder.go
-index 8c27182..b331173 100644
+index 8c27182..fe45717 100644
 --- a/v2/config/builder.go
 +++ b/v2/config/builder.go
 @@ -8,6 +8,7 @@ import (
@@ -51,15 +51,16 @@ index 8c27182..b331173 100644
  	if err := setChainHop(ctx, opt, &outbounds, &endpoints, staticIPs); err != nil {
  		return err
  	}
-@@ -418,6 +428,7 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
+@@ -418,6 +428,8 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
  			},
  		}...,
  	)
 +	addFortinetStatusGroups(options, work)
++	addFortinetStartup(android, opt, options, tags)
  
  	return nil
  }
-@@ -842,6 +853,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+@@ -842,6 +854,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
  	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
  	if useAppRules {
  		options.Outbounds = append(options.Outbounds, appRules.outbounds...)
@@ -67,12 +68,63 @@ index 8c27182..b331173 100644
  	}
  
  	// An IPv6 connection is refused at once, before its handshake, so the app falls back to IPv4
+@@ -937,7 +950,11 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 			},
+ 		},
+ 	})
+-	if rule, ok := remoteDNSRouteRule(hopt, OutboundMainDetour); ok {
++	defaultRoute, remoteDNSDetour, defaultDNS := defaultOutbound(hopt), OutboundMainDetour, DNSMultiRemoteTag
++	if startup, _ := fortinetStartupTags(options); startup != "" {
++		defaultRoute, remoteDNSDetour, defaultDNS = startup, startup, fortinetStartupDNS
++	}
++	if rule, ok := remoteDNSRouteRule(hopt, remoteDNSDetour); ok {
+ 		routeRules = append(routeRules, rule)
+ 	}
+ 	userRulesAt := len(routeRules)
+@@ -1239,7 +1256,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 	routeRules = append(append(tunnelInboundRules(options.Endpoints), guard...), routeRules...)
+ 	options.Route = &option.RouteOptions{
+ 		Rules:               routeRules,
+-		Final:               option.OutboundReference{Tag: defaultOutbound(hopt)},
++		Final:               option.OutboundReference{Tag: defaultRoute},
+ 		IPv6Fallback:        ipv6ForClients(hopt.IPv6Mode), // see ipv6ForClients
+ 		AutoDetectInterface: (!C.IsAndroid && !C.IsIos) && (hopt.EnableTun || hopt.EnableTunService),
+ 		DefaultDomainResolver: &option.DomainResolveOptions{
+@@ -1298,7 +1315,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+ 		DNSRuleAction: option.DNSRuleAction{
+ 			Action: C.RuleActionTypeRoute,
+ 			RouteOptions: option.DNSRouteActionOptions{
+-				Server: DNSMultiRemoteTag,
++				Server: defaultDNS,
+ 				AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
+ 					// no AAAA for the apps unless the IPv6 mode turns IPv6 on, and then none
+ 					// through a proxy found without IPv6 (hiddify-app #2307, #2420)
+diff --git a/v2/config/dns.go b/v2/config/dns.go
+index 872a84d..4e0b6f6 100644
+--- a/v2/config/dns.go
++++ b/v2/config/dns.go
+@@ -330,6 +330,15 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
+ 	if tag := tailnetTag(options.Endpoints); tag != "" {
+ 		dnsOptions.Servers = append(dnsOptions.Servers, tailnetDNSServer(tag))
+ 	}
++	if startup, _ := fortinetStartupTags(options); startup != "" {
++		dnsOptions.Final = fortinetStartupDNS
++		dnsOptions.Servers = append(dnsOptions.Servers, option.DNSServerOptions{
++			Tag: fortinetStartupDNS, Type: C.DNSTypeGroup,
++			Options: &option.GroupDNSServerOptions{
++				Servers: []string{DNSMultiRemoteTag, DNSMultiDirectTag}, VPNStartupOutbound: startup,
++			},
++		})
++	}
+ 	options.DNS = &dnsOptions
+ 
+ 	// options.DNS.StaticIPs["time.apple.com"] = []string{"time.g.aaplimg.com", "time.apple.com"}
 diff --git a/v2/config/fortinet_split.go b/v2/config/fortinet_split.go
 new file mode 100644
-index 0000000..950713d
+index 0000000..0bf2f1a
 --- /dev/null
 +++ b/v2/config/fortinet_split.go
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,216 @@
 +package config
 +
 +import (
@@ -242,6 +294,9 @@ index 0000000..950713d
 +// only the DNS learned by the selected work tunnel(s); an unavailable endpoint or missing
 +// resolver fails the lookup without falling through to the personal proxy or system DNS.
 +func (b *appRouteRules) fortinetRuleDNS(target string) string {
++	if b.startupWork != "" && (target == OutboundMainDetour || target == b.startupWork) {
++		return b.fortinetEndpointDNS(b.startupWork)
++	}
 +	if target == OutboundMainDetour || len(b.work) == 0 {
 +		return ""
 +	}
@@ -251,15 +306,8 @@ index 0000000..950713d
 +	if b.workDNS == nil {
 +		b.workDNS = map[string]string{}
 +	}
-+	newTag := func() string { return fmt.Sprintf("dns-fortinet-work-%d", len(b.dnsServers)+1) }
 +	if b.work[target] {
-+		tag := newTag()
-+		b.dnsServers = append(b.dnsServers, option.DNSServerOptions{
-+			Type: C.DNSTypeOpenConnect, Tag: tag,
-+			Options: &option.OpenConnectDNSServerOptions{Endpoint: target, AcceptDefaultResolvers: true},
-+		})
-+		b.workDNS[target] = tag
-+		return tag
++		return b.fortinetEndpointDNS(target)
 +	}
 +	members := b.ruleMembers[target]
 +	if len(members) == 0 || slices.ContainsFunc(members, func(tag string) bool { return !b.work[tag] }) {
@@ -269,10 +317,26 @@ index 0000000..950713d
 +	for _, member := range members {
 +		servers = append(servers, b.fortinetRuleDNS(member))
 +	}
-+	tag := newTag()
++	tag := fmt.Sprintf("dns-fortinet-work-%d", len(b.dnsServers)+1)
 +	b.dnsServers = append(b.dnsServers, option.DNSServerOptions{
 +		Type: C.DNSTypeGroup, Tag: tag,
 +		Options: &option.GroupDNSServerOptions{Servers: servers, Mode: C.DNSGroupModeSequential},
++	})
++	b.workDNS[target] = tag
++	return tag
++}
++
++func (b *appRouteRules) fortinetEndpointDNS(target string) string {
++	if tag := b.workDNS[target]; tag != "" {
++		return tag
++	}
++	if b.workDNS == nil {
++		b.workDNS = map[string]string{}
++	}
++	tag := fmt.Sprintf("dns-fortinet-work-%d", len(b.dnsServers)+1)
++	b.dnsServers = append(b.dnsServers, option.DNSServerOptions{
++		Type: C.DNSTypeOpenConnect, Tag: tag,
++		Options: &option.OpenConnectDNSServerOptions{Endpoint: target, AcceptDefaultResolvers: true},
 +	})
 +	b.workDNS[target] = tag
 +	return tag
@@ -508,26 +572,155 @@ index 0000000..2475525
 +		})
 +	}
 +}
+diff --git a/v2/config/fortinet_startup.go b/v2/config/fortinet_startup.go
+new file mode 100644
+index 0000000..47b06ff
+--- /dev/null
++++ b/v2/config/fortinet_startup.go
+@@ -0,0 +1,58 @@
++package config
++
++import (
++	"fmt"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++)
++
++const fortinetStartupDNS = "dns-fortinet-startup"
++
++// Keep the temporary path out of every selector. It controls unmatched traffic and its DNS only.
++func addFortinetStartup(android bool, opt *HiddifyOptions, options *option.Options, tags []string) {
++	if !android || !opt.EnableTun || opt.KillSwitch || opt.RemoteDnsOnly || opt.EnableFullConfig ||
++		(opt.ChainStatus != "" && opt.ChainStatus != ChainStatusOff) ||
++		(opt.DefaultOutbound != "" && opt.DefaultOutbound != "proxy") || len(tags) != 1 || len(options.Endpoints) != 1 {
++		return
++	}
++	endpoint := &options.Endpoints[0]
++	if endpoint.Tag != tags[0] || !isFortinetEndpoint(*endpoint) ||
++		endpoint.Options.(*option.OpenConnectEndpointOptions).OnDemand || endpoint.Lazy {
++		return
++	}
++	base := "fortinet-startup §hide§"
++	tag := base
++	for i := 2; outboundTagExists(options, tag); i++ {
++		tag = fmt.Sprintf("%s-%d", base, i)
++	}
++	options.Outbounds = append(options.Outbounds, option.Outbound{
++		Type: C.TypeFallback, Tag: tag,
++		Options: &option.FallbackOutboundOptions{
++			Outbounds: []string{endpoint.Tag, OutboundDirectTag}, VPNStartupOnly: true,
++		},
++	})
++}
++
++func outboundTagExists(options *option.Options, tag string) bool {
++	for _, out := range options.Outbounds {
++		if out.Tag == tag {
++			return true
++		}
++	}
++	for _, end := range options.Endpoints {
++		if end.Tag == tag {
++			return true
++		}
++	}
++	return false
++}
++
++func fortinetStartupTags(options *option.Options) (outbound, endpoint string) {
++	for _, out := range options.Outbounds {
++		if group, ok := out.Options.(*option.FallbackOutboundOptions); ok && group.VPNStartupOnly && len(group.Outbounds) == 2 {
++			return out.Tag, group.Outbounds[0]
++		}
++	}
++	return "", ""
++}
+diff --git a/v2/config/fortinet_startup_test.go b/v2/config/fortinet_startup_test.go
+new file mode 100644
+index 0000000..d08907b
+--- /dev/null
++++ b/v2/config/fortinet_startup_test.go
+@@ -0,0 +1,58 @@
++//go:build with_openconnect
++
++package config
++
++import (
++	"testing"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/option"
++)
++
++func TestAndroidFortinetStartup(t *testing.T) {
++	for _, tc := range []struct {
++		name, extra, input string
++		started            bool
++	}{
++		{"standalone", "", `{"endpoints":[` + fortinetTestEndpoint + `]}`, true},
++		{"mixed profile", "", fortinetTestMixed, false},
++		{"kill switch", `,"kill-switch":true`, `{"endpoints":[` + fortinetTestEndpoint + `]}`, false},
++		{"remote DNS only", `,"remote-dns-only":true`, `{"endpoints":[` + fortinetTestEndpoint + `]}`, false},
++		{"block unmatched", `,"default-outbound":"block"`, `{"endpoints":[` + fortinetTestEndpoint + `]}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx := testContext(t)
++			settings := chainTestOptions(t, `{"region":"other","chain-status":"off","enable-tun":true,`+fortinetTestRules+tc.extra+`}`)
++			options, err := buildConfigOn(ctx, settings, &ReadOptions{Content: tc.input}, true)
++			if err != nil {
++				t.Fatal(err)
++			}
++			startup, endpoint := fortinetStartupTags(options)
++			if (startup != "") != tc.started {
++				t.Fatalf("startup route = %q", startup)
++			}
++			if !tc.started {
++				return
++			}
++			if options.Route.Final.Tag != startup || options.DNS.Final != fortinetStartupDNS || endpoint != fortinetTestTag {
++				t.Fatal("temporary route/DNS not applied to the unmatched path")
++			}
++			foundWork := false
++			for _, rule := range options.DNS.Rules {
++				if len(rule.DefaultOptions.DomainSuffix) == 1 && rule.DefaultOptions.DomainSuffix[0] == "office.example" {
++					for _, server := range options.DNS.Servers {
++						if workDNS, ok := server.Options.(*option.OpenConnectDNSServerOptions); ok && server.Tag == rule.DefaultOptions.RouteOptions.Server && workDNS.Endpoint == endpoint {
++							foundWork = true
++						}
++					}
++				}
++			}
++			if !foundWork {
++				t.Fatal("explicit work DNS would escape the Fortinet endpoint")
++			}
++			if err := libbox.CheckConfigOptions(options); err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
 diff --git a/v2/config/keep_top.go b/v2/config/keep_top.go
-index 8e0b770..21954f3 100644
+index 8e0b770..1908ffa 100644
 --- a/v2/config/keep_top.go
 +++ b/v2/config/keep_top.go
-@@ -157,8 +157,9 @@ func ApplyKeepTop(options *option.Options, hopt *HiddifyOptions, candidates []st
+@@ -157,8 +157,10 @@ func ApplyKeepTop(options *option.Options, hopt *HiddifyOptions, candidates []st
  		}
  	}
  	var managedEndpoints []*option.Endpoint
 +	work := splitFortinetProxies(options) // keep their sign-in alive independently of public ranking
++	_, startupEndpoint := fortinetStartupTags(options)
  	for i := range options.Endpoints {
 -		if end := &options.Endpoints[i]; wanted[end.Tag] && canBeLazyEndpoint(end) && !isChainHop(end.Tag) {
-+		if end := &options.Endpoints[i]; wanted[end.Tag] && !work[end.Tag] && canBeLazyEndpoint(end) && !isChainHop(end.Tag) {
++		if end := &options.Endpoints[i]; wanted[end.Tag] && end.Tag != startupEndpoint && !work[end.Tag] && canBeLazyEndpoint(end) && !isChainHop(end.Tag) {
  			managedEndpoints = append(managedEndpoints, end)
  		}
  	}
 diff --git a/v2/config/route_rules.go b/v2/config/route_rules.go
-index 7ba853c..1c8a679 100644
+index 7ba853c..e6888ff 100644
 --- a/v2/config/route_rules.go
 +++ b/v2/config/route_rules.go
-@@ -47,18 +47,22 @@ type appRouteRules struct {
+@@ -47,18 +47,23 @@ type appRouteRules struct {
  	fakeDNS   bool
  	blockQuic bool
  	hopt      *HiddifyOptions
@@ -546,16 +739,18 @@ index 7ba853c..1c8a679 100644
  	tagByFilter map[string]string
  	takenTags   map[string]bool // the config's outbound and endpoint tags
 +	work        map[string]bool
++	startupWork string
 +	workDNS     map[string]string // DNS transport by work endpoint or work-only rule group
 +	ruleMembers map[string][]string
  
  	// where the proxy filters send their rules' traffic, each once: their groups, and the proxies
  	// a filter picked alone
-@@ -68,17 +72,19 @@ type appRouteRules struct {
+@@ -68,17 +73,21 @@ type appRouteRules struct {
  // buildAppRouteRules builds the app's rules for the config built so far (options), whose
  // selectable proxies a proxy filter picks from.
  func buildAppRouteRules(hopt *HiddifyOptions, options *option.Options) *appRouteRules {
 +	work := splitFortinetProxies(options)
++	_, startupWork := fortinetStartupTags(options)
  	b := &appRouteRules{
  		region:      hopt.Region,
  		fakeDNS:     hopt.EnableFakeDNS,
@@ -569,10 +764,11 @@ index 7ba853c..1c8a679 100644
  		tagByFilter: map[string]string{},
  		takenTags:   map[string]bool{},
 +		work:        work,
++		startupWork: startupWork,
  	}
  	for _, out := range options.Outbounds {
  		b.takenTags[out.Tag] = true
-@@ -282,18 +288,41 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
+@@ -282,18 +291,41 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
  			PredefinedOptions: option.DNSRouteActionPredefined{Rcode: &rcode},
  		}
  	default:
@@ -620,7 +816,7 @@ index 7ba853c..1c8a679 100644
  				},
  			},
  		}
-@@ -301,9 +330,9 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
+@@ -301,9 +333,9 @@ func (b *appRouteRules) addDNSRule(rule *Rule, raw option.RawDefaultRule, dnsRul
  	b.dnsRules = append(b.dnsRules, option.DefaultDNSRule{RawDefaultDNSRule: dnsRaw, DNSRuleAction: action})
  }
  
@@ -633,7 +829,7 @@ index 7ba853c..1c8a679 100644
  	messages := map[string]bool{}
  	for _, out := range options.Outbounds {
  		messages[out.Tag] = isMessageOutbound(out)
-@@ -321,6 +350,22 @@ func selectableProxies(options *option.Options) []string {
+@@ -321,6 +353,22 @@ func selectableProxies(options *option.Options) []string {
  				proxies = append(proxies, tag.Tag)
  			}
  		}
@@ -656,7 +852,7 @@ index 7ba853c..1c8a679 100644
  		return proxies
  	}
  	return nil
-@@ -356,7 +401,7 @@ type ruleProxyGroup struct {
+@@ -356,7 +404,7 @@ type ruleProxyGroup struct {
  func ruleProxyGroups(options *option.Options) []ruleProxyGroup {
  	var groups []ruleProxyGroup
  	for _, out := range options.Outbounds {
@@ -665,7 +861,7 @@ index 7ba853c..1c8a679 100644
  			continue
  		}
  		group := ruleProxyGroup{tag: out.Tag}
-@@ -375,6 +420,8 @@ func ruleProxyGroups(options *option.Options) []ruleProxyGroup {
+@@ -375,6 +423,8 @@ func ruleProxyGroups(options *option.Options) []ruleProxyGroup {
  // that proxy itself when only one matches, as a group of one has nothing to pick or test between;
  // otherwise the main proxy. A filter that is not a valid expression or matches no proxy leaves the
  // main proxy too, as the rule list is built with no way to fail.
@@ -674,7 +870,7 @@ index 7ba853c..1c8a679 100644
  //
  // The group is a selector like the main one, shown next to it in the app: the user picks one of
  // its proxies, its auto group (the fastest of them) or its balance group (the goal chosen for the
-@@ -396,6 +443,9 @@ func (b *appRouteRules) proxyOutbound(filter string) string {
+@@ -396,6 +446,9 @@ func (b *appRouteRules) proxyOutbound(filter string) string {
  				members = append(members, proxy)
  			}
  		}
@@ -684,7 +880,7 @@ index 7ba853c..1c8a679 100644
  		switch len(members) {
  		case 0:
  		case 1:
-@@ -455,6 +505,12 @@ func (b *appRouteRules) addRuleGroup(name string, members []string) string {
+@@ -455,6 +508,12 @@ func (b *appRouteRules) addRuleGroup(name string, members []string) string {
  		b.takenTags[out.Tag] = true
  	}
  	b.takenTags[tag] = true

@@ -66,14 +66,15 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
 
-      - name: Apply and test the FortiGate split-routing fix
+      - name: Apply and test the FortiGate routing fixes
         run: |
-          patch="$GITHUB_WORKSPACE/build-support/browser-sso-split/hiddify-core.patch"
-          git -C hiddify-core apply --check "$patch"
-          git -C hiddify-core apply "$patch"
+          patches="$GITHUB_WORKSPACE/build-support/browser-sso-split"
+          git -C hiddify-core/hiddify-sing-box apply "$patches/hiddify-sing-box.patch"
+          git -C hiddify-core apply "$patches/hiddify-core.patch"
           cd hiddify-core
           tags=$(make -s NAIVE=0 print-TAGS)
           go test -tags "$tags" -ldflags=-checklinkname=0 ./v2/config
+          go test -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-box/protocol/group github.com/sagernet/sing-box/dns/transport -run '^TestH_VPNStartup'
 
       - name: Build the ARM64 core
         run: |
